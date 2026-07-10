@@ -20,31 +20,34 @@ DEFAULT_SETTINGS = {
     'rapid_speed':         '5000',
 }
 
-DEFAULT_PRESETS = {
-    '標準': {'hot_start_distance':'50.0','hot_start_time':'2.5',
-             'hot_pierce_ms':'800','cold_pierce_ms':'2400'},
-    '夏用': {'hot_start_distance':'60.0','hot_start_time':'3.0',
-             'hot_pierce_ms':'600','cold_pierce_ms':'2000'},
-    '冬用': {'hot_start_distance':'40.0','hot_start_time':'2.0',
-             'hot_pierce_ms':'1000','cold_pierce_ms':'3000'},
+# 板厚(mm) → カット速度(mm/min) の初期値。
+# あくまで仮の目安。実機（XY最大2000mm/min）で切って「登録」で上書きすること。
+DEFAULT_THICKNESS_SPEEDS = {
+    '1.0': '2000',
+    '1.6': '1800',
+    '2.3': '1500',
+    '3.2': '1200',
+    '4.5': '900',
+    '6.0': '600',
+    '9.0': '350',
 }
 
 def load():
     if not os.path.exists(SETTINGS_FILE):
-        return dict(DEFAULT_SETTINGS), dict(DEFAULT_PRESETS)
+        return dict(DEFAULT_SETTINGS), dict(DEFAULT_THICKNESS_SPEEDS)
     try:
         with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
             data = json.load(f)
         settings = {**DEFAULT_SETTINGS, **data.get('settings', {})}
-        presets  = {**DEFAULT_PRESETS,  **data.get('presets',  {})}
-        return settings, presets
+        thickness = data.get('thickness_speeds') or dict(DEFAULT_THICKNESS_SPEEDS)
+        return settings, thickness
     except Exception:
-        return dict(DEFAULT_SETTINGS), dict(DEFAULT_PRESETS)
+        return dict(DEFAULT_SETTINGS), dict(DEFAULT_THICKNESS_SPEEDS)
 
-def save(settings: dict, presets: dict):
+def save(settings: dict, thickness_speeds: dict):
     try:
         with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump({'settings': settings, 'presets': presets},
+            json.dump({'settings': settings, 'thickness_speeds': thickness_speeds},
                       f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f'設定保存失敗: {e}')

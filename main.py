@@ -59,7 +59,7 @@ class PlasmaCamApp:
         self._drag_entry_idx = None
 
         # 設定ファイルからロード
-        self._saved_settings, self._presets = settings_manager.load()
+        self._saved_settings, self._thickness_speeds = settings_manager.load()
 
         self._build_menu()
         self._build_ui()
@@ -186,10 +186,25 @@ class PlasmaCamApp:
         _cv2.bind('<Enter>', lambda e: _cv2.bind_all('<MouseWheel>', _mw2))
         _cv2.bind('<Leave>', lambda e: _cv2.unbind_all('<MouseWheel>'))
 
-        # ── 列3: 機械制御 ─────────────────────────────────
+        # ── 列3: 機械制御（スクロール対応） ─────────────────
         col3 = ttk.LabelFrame(h_pane, text='🎮 機械制御')
         h_pane.add(col3, minsize=200, stretch='never')
-        t2 = col3   # _build_control_tab に渡す
+
+        _cv3  = tk.Canvas(col3, borderwidth=0, highlightthickness=0)
+        _sb3  = ttk.Scrollbar(col3, orient=tk.VERTICAL, command=_cv3.yview)
+        _cv3.configure(yscrollcommand=_sb3.set)
+        _sb3.pack(side=tk.RIGHT, fill=tk.Y)
+        _cv3.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        t2 = ttk.Frame(_cv3)   # _build_control_tab に渡す
+        _wid3 = _cv3.create_window((0, 0), window=t2, anchor='nw')
+
+        def _cfg3(e): _cv3.configure(scrollregion=_cv3.bbox('all'))
+        def _cw3(e):  _cv3.itemconfig(_wid3, width=e.width)
+        def _mw3(e):  _cv3.yview_scroll(int(-1*(e.delta/120)), 'units')
+        t2.bind('<Configure>', _cfg3)
+        _cv3.bind('<Configure>', _cw3)
+        _cv3.bind('<Enter>', lambda e: _cv3.bind_all('<MouseWheel>', _mw3))
+        _cv3.bind('<Leave>', lambda e: _cv3.unbind_all('<MouseWheel>'))
 
         # ── 列4: コマンド入力 + コンソール (縦2分割) ─────
         col4 = tk.PanedWindow(h_pane, orient=tk.VERTICAL,
@@ -428,8 +443,6 @@ class PlasmaCamApp:
             e = self.dxf_entries[self._drag_entry_idx]
             e['offset_x'] = ox
             e['offset_y'] = oy
-            self.offset_x.set(f'{ox:.1f}')
-            self.offset_y.set(f'{oy:.1f}')
             self._update_entry_display(self._drag_entry_idx)
         elif self._drag_mode == 'pan':
             self.ax.set_xlim([v - dx for v in self._drag_xlim])
@@ -688,12 +701,12 @@ class PlasmaCamApp:
     # ------------------------------------------------------------------ settings tab
     def _build_settings_tab(self, parent):
         def g(p, label, var, r, c):
-            ttk.Label(p, text=label, font=('', 8)).grid(row=r, column=c*2,   sticky='e', padx=(4,2), pady=2)
-            ttk.Entry(p, textvariable=var, width=7).grid(row=r, column=c*2+1, sticky='w', padx=(0,6), pady=2)
+            ttk.Label(p, text=label, font=('', 8)).grid(row=r, column=c*2,   sticky='e', padx=(4,2), pady=1)
+            ttk.Entry(p, textvariable=var, width=7).grid(row=r, column=c*2+1, sticky='w', padx=(0,6), pady=1)
 
         # ---- プラズマ設定 (2列グリッド) ----
         sf = ttk.LabelFrame(parent, text='プラズマ設定')
-        sf.pack(fill=tk.X, padx=5, pady=(4, 2))
+        sf.pack(fill=tk.X, padx=5, pady=(2, 1))
 
         s = self._saved_settings
         self.feed_rate        = tk.StringVar(value=s.get('feed_rate',        '3000'))
@@ -716,7 +729,7 @@ class PlasmaCamApp:
         g(sf, 'ホーム退避Z(mm)',    self.home_z_clearance, 3, 1)
 
         li_f = ttk.Frame(sf)
-        li_f.grid(row=4, column=0, columnspan=4, sticky='w', padx=6, pady=(4, 2))
+        li_f.grid(row=4, column=0, columnspan=4, sticky='w', padx=6, pady=(1, 1))
         self.lead_in_type = tk.StringVar(value=s.get('lead_in_type', 'line'))
         ttk.Label(li_f, text='リードイン種類:', font=('',8)).pack(side=tk.LEFT)
         ttk.Radiobutton(li_f, text='直線', variable=self.lead_in_type, value='line').pack(side=tk.LEFT)
@@ -735,29 +748,33 @@ class PlasmaCamApp:
         z_note = ttk.Label(sf,
             text='※ ピアス時に現在位置から上昇→待機→元の切断高さに戻る（0で無効）',
             font=('', 7), foreground='#777')
-        z_note.grid(row=5, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 4))
+        z_note.grid(row=5, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
 
         # 設定保存ボタン
         save_row = ttk.Frame(sf)
-        save_row.grid(row=6, column=0, columnspan=4, sticky='ew', padx=4, pady=(2, 4))
+        save_row.grid(row=6, column=0, columnspan=4, sticky='ew', padx=4, pady=(1, 2))
         ttk.Button(save_row, text='💾 設定を保存',
                    command=self._save_settings_now).pack(fill=tk.X)
 
-        # プリセット（コンパクト版）
-        pf = ttk.LabelFrame(parent, text='プリセット')
-        pf.pack(fill=tk.X, padx=5, pady=(2, 2))
-        pr_row = ttk.Frame(pf)
-        pr_row.pack(fill=tk.X, padx=4, pady=4)
-        self._preset_var = tk.StringVar()
-        self._preset_cb  = ttk.Combobox(pr_row, textvariable=self._preset_var,
-                                         width=10, state='readonly')
-        self._preset_cb.pack(side=tk.LEFT, padx=(0,3))
-        self._preset_cb.bind('<<ComboboxSelected>>', self._apply_preset)
-        ttk.Button(pr_row, text='保存', width=4,
-                   command=self._save_preset).pack(side=tk.LEFT, padx=1)
-        ttk.Button(pr_row, text='削除', width=4,
-                   command=self._delete_preset).pack(side=tk.LEFT, padx=1)
-        self._refresh_preset_list()
+        # ---- 板厚 → カット速度 ----
+        tf = ttk.LabelFrame(parent, text='板厚 → カット速度')
+        tf.pack(fill=tk.X, padx=5, pady=(0, 1))
+        t_row = ttk.Frame(tf)
+        t_row.pack(fill=tk.X, padx=4, pady=(2, 0))
+        ttk.Label(t_row, text='板厚:', font=('', 8)).pack(side=tk.LEFT)
+        self._thickness_var = tk.StringVar()
+        self._thickness_cb = ttk.Combobox(t_row, textvariable=self._thickness_var,
+                                          width=6)
+        self._thickness_cb.pack(side=tk.LEFT, padx=(2, 0))
+        ttk.Label(t_row, text='mm', font=('', 8)).pack(side=tk.LEFT, padx=(1, 6))
+        self._thickness_cb.bind('<<ComboboxSelected>>', self._apply_thickness)
+        ttk.Button(t_row, text='登録', width=4,
+                   command=self._register_thickness).pack(side=tk.LEFT, padx=1)
+        ttk.Button(t_row, text='削除', width=4,
+                   command=self._delete_thickness).pack(side=tk.LEFT, padx=1)
+        ttk.Label(tf, text='※ 板厚を選ぶとカット速度に反映。新しい板厚は「板厚とカット速度を入力→登録」',
+                  font=('', 7), foreground='#777').pack(anchor='w', padx=6, pady=(0, 2))
+        self._refresh_thickness_list()
 
         # 後方互換用（他の箇所から参照されるため）
         self.hot_pierce_ms      = tk.StringVar(value='0')
@@ -768,10 +785,10 @@ class PlasmaCamApp:
 
         # ---- ファイルリスト ----
         ff = ttk.LabelFrame(parent, text='DXFファイル')
-        ff.pack(fill=tk.X, padx=5, pady=(2, 2))
+        ff.pack(fill=tk.X, padx=5, pady=(0, 1))
 
         list_frame = ttk.Frame(ff)
-        list_frame.pack(fill=tk.X, padx=5, pady=(3, 0))
+        list_frame.pack(fill=tk.X, padx=5, pady=(2, 0))
         self.file_listbox = tk.Listbox(list_frame, height=3, selectmode=tk.SINGLE, font=('', 9))
         sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.file_listbox.yview)
         self.file_listbox.config(yscrollcommand=sb.set)
@@ -780,33 +797,30 @@ class PlasmaCamApp:
         self.file_listbox.bind('<<ListboxSelect>>', self._on_file_select)
 
         btn_row = ttk.Frame(ff)
-        btn_row.pack(fill=tk.X, padx=5, pady=3)
+        btn_row.pack(fill=tk.X, padx=5, pady=2)
         ttk.Button(btn_row, text='DXF追加', command=self.open_dxf).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(btn_row, text='削除',    command=self._delete_selected_file).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
         self.info_label = ttk.Label(ff, text='未選択', font=('', 8))
-        self.info_label.pack(padx=5, pady=(0,3))
+        self.info_label.pack(padx=5, pady=(0,2))
 
-        # ---- パス一覧 + 移動ボタン ----
-        pf = ttk.LabelFrame(parent, text='パス一覧')
-        pf.pack(fill=tk.X, padx=5, pady=(0, 2))
-
-        path_list_frame = ttk.Frame(pf)
-        path_list_frame.pack(fill=tk.X, padx=4, pady=(3,0))
-        self.path_listbox = tk.Listbox(path_list_frame, height=4,
-                                       selectmode=tk.SINGLE, font=('Consolas', 8))
-        psb = ttk.Scrollbar(path_list_frame, orient=tk.VERTICAL,
-                            command=self.path_listbox.yview)
-        self.path_listbox.config(yscrollcommand=psb.set)
-        self.path_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        psb.pack(side=tk.RIGHT, fill=tk.Y)
-
-        ttk.Button(pf, text='🎯  ここへ移動',
-                   command=self._goto_selected_path).pack(
-                       fill=tk.X, padx=5, pady=(3, 5))
+        # ---- 拡大縮小 ----
+        sf = ttk.LabelFrame(parent, text='拡大縮小（選択ファイル・元サイズ比）')
+        sf.pack(fill=tk.X, padx=5, pady=(0, 1))
+        srow = ttk.Frame(sf)
+        srow.pack(fill=tk.X, padx=4, pady=2)
+        ttk.Label(srow, text='倍率:').pack(side=tk.LEFT)
+        self.scale_var = tk.StringVar(value='1.00')
+        ttk.Entry(srow, textvariable=self.scale_var, width=7).pack(side=tk.LEFT, padx=3)
+        ttk.Button(srow, text='適用', width=5,
+                   command=self._apply_scale_input).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(srow, text='－5%', width=6,
+                   command=lambda: self._scale_step(-0.05)).pack(side=tk.LEFT, padx=1)
+        ttk.Button(srow, text='＋5%', width=6,
+                   command=lambda: self._scale_step(0.05)).pack(side=tk.LEFT, padx=1)
 
         btn_row_gc = ttk.Frame(parent)
-        btn_row_gc.pack(fill=tk.X, padx=5, pady=2)
+        btn_row_gc.pack(fill=tk.X, padx=5, pady=1)
         ttk.Button(btn_row_gc, text='⚙ CAM編集',
                    command=self.show_cam_editor).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(btn_row_gc, text='▶ プレビュー',
@@ -818,7 +832,7 @@ class PlasmaCamApp:
 
         # CAM設定ファイル 保存/読み込み
         cam_io_row = ttk.Frame(parent)
-        cam_io_row.pack(fill=tk.X, padx=5, pady=(0, 2))
+        cam_io_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         ttk.Button(cam_io_row, text='📤 CAM設定を書き出し',
                    command=self.export_cam_settings).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(cam_io_row, text='📥 CAM設定を読み込み',
@@ -826,47 +840,25 @@ class PlasmaCamApp:
 
         # CAM計画（切断順序・リードイン方向）保存/読み込み
         cam_plan_row = ttk.Frame(parent)
-        cam_plan_row.pack(fill=tk.X, padx=5, pady=(0, 2))
+        cam_plan_row.pack(fill=tk.X, padx=5, pady=(0, 1))
         ttk.Button(cam_plan_row, text='💾 CAM計画を保存',
                    command=self.save_cam_plan).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(cam_plan_row, text='📂 CAM計画を読み込み',
                    command=self.load_cam_plan).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
         btn_row_view = ttk.Frame(parent)
-        btn_row_view.pack(fill=tk.X, padx=5, pady=(0, 2))
+        btn_row_view.pack(fill=tk.X, padx=5, pady=(0, 1))
         ttk.Button(btn_row_view, text='🔭 全体を表示',
                    command=self._fit_view).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(btn_row_view, text='⌂ マシン全体',
                    command=self._reset_view).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
-        # ---- オフセット ----
-        of = ttk.LabelFrame(parent, text='オフセット (mm)')
-        of.pack(fill=tk.X, padx=5, pady=(2, 2))
-
-        self.offset_x = tk.StringVar(value='0')
-        self.offset_y = tk.StringVar(value='0')
-
-        ox_row = ttk.Frame(of)
-        ox_row.pack(fill=tk.X, padx=4, pady=2)
-        ttk.Label(ox_row, text='X:').pack(side=tk.LEFT)
-        ttk.Entry(ox_row, textvariable=self.offset_x, width=7).pack(side=tk.LEFT, padx=3)
-        ttk.Button(ox_row, text='-10', width=4, command=lambda: self._change_offset('x',-10)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(ox_row, text='+10', width=4, command=lambda: self._change_offset('x', 10)).pack(side=tk.LEFT, padx=1)
-
-        oy_row = ttk.Frame(of)
-        oy_row.pack(fill=tk.X, padx=4, pady=2)
-        ttk.Label(oy_row, text='Y:').pack(side=tk.LEFT)
-        ttk.Entry(oy_row, textvariable=self.offset_y, width=7).pack(side=tk.LEFT, padx=3)
-        ttk.Button(oy_row, text='-10', width=4, command=lambda: self._change_offset('y',-10)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(oy_row, text='+10', width=4, command=lambda: self._change_offset('y', 10)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(of, text='反映', command=self._apply_offset).pack(fill=tk.X, padx=5, pady=(0,3))
-
         # ---- シリアル接続 ----
         cf = ttk.LabelFrame(parent, text='シリアル接続 (GRBL)')
-        cf.pack(fill=tk.X, padx=5, pady=(2, 4))
+        cf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         row1 = ttk.Frame(cf)
-        row1.pack(fill=tk.X, padx=5, pady=(3,0))
+        row1.pack(fill=tk.X, padx=5, pady=(2,0))
         ttk.Label(row1, text='COM:').pack(side=tk.LEFT)
         self.port_var = tk.StringVar()
         self.port_cb = ttk.Combobox(row1, textvariable=self.port_var, width=8)
@@ -877,93 +869,80 @@ class PlasmaCamApp:
         ttk.Button(row1, text='更新', command=self._refresh_ports, width=4).pack(side=tk.LEFT)
 
         row2 = ttk.Frame(cf)
-        row2.pack(fill=tk.X, padx=5, pady=(2,3))
+        row2.pack(fill=tk.X, padx=5, pady=(1,2))
         self.connect_btn = ttk.Button(row2, text='接続', command=self._toggle_connect)
         self.connect_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         self.offline_btn = ttk.Button(row2, text='オフライン', command=self._toggle_offline)
         self.offline_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
         self.conn_status = ttk.Label(cf, text='未接続', foreground='gray', font=('',8))
-        self.conn_status.pack(padx=5, pady=(0,3))
+        self.conn_status.pack(padx=5, pady=(0,2))
 
         self._refresh_ports()
 
-    # ------------------------------------------------------------------ preset helpers
-    def _refresh_preset_list(self):
-        names = list(self._presets.keys())
-        self._preset_cb['values'] = names
-        if names and not self._preset_var.get():
-            self._preset_var.set(names[0])
+    # ------------------------------------------------------------------ thickness → speed helpers
+    def _refresh_thickness_list(self, select=None):
+        def fkey(k):
+            try:
+                return float(k)
+            except ValueError:
+                return float('inf')
+        self._thickness_cb['values'] = sorted(self._thickness_speeds.keys(), key=fkey)
+        if select is not None:
+            self._thickness_var.set(select)
 
-    def _apply_preset(self, event=None):
-        name = self._preset_var.get()
-        if name not in self._presets:
-            return
-        p = self._presets[name]
-        if 'feed_rate'       in p: self.feed_rate.set(p['feed_rate'])
-        if 'kerf_width'      in p: self.kerf_width.set(p['kerf_width'])
-        if 'lead_in_length'  in p: self.lead_in_length.set(p['lead_in_length'])
-        if 'lead_out_length' in p: self.lead_out_length.set(p['lead_out_length'])
-        if 'pierce_delay'    in p: self.pierce_delay.set(p['pierce_delay'])
-        if 'post_cut_delay'  in p: self.post_cut_delay.set(p['post_cut_delay'])
-        if 'pierce_z_height' in p: self.pierce_z_height.set(p['pierce_z_height'])
-        if 'cut_z_height'    in p: self.cut_z_height.set(p['cut_z_height'])
+    def _apply_thickness(self, event=None):
+        t = self._thickness_var.get().strip()
+        if t in self._thickness_speeds:
+            self.feed_rate.set(self._thickness_speeds[t])
+            self._log(f'📏 板厚 {t}mm → カット速度 {self._thickness_speeds[t]} mm/min', 'info')
 
-    def _save_preset(self):
-        from tkinter.simpledialog import askstring
-        name = askstring('プリセット保存', 'プリセット名を入力してください:',
-                         parent=self.root)
-        if not name or not name.strip():
+    def _register_thickness(self):
+        t = self._thickness_var.get().strip()
+        try:
+            key = f'{float(t):g}'
+        except ValueError:
+            messagebox.showwarning('警告', '板厚は数値で入力してください（例: 3.2）')
             return
-        name = name.strip()
-        self._presets[name] = {
-            'feed_rate':       self.feed_rate.get(),
-            'kerf_width':      self.kerf_width.get(),
-            'lead_in_length':  self.lead_in_length.get(),
-            'lead_out_length': self.lead_out_length.get(),
-            'pierce_delay':    self.pierce_delay.get(),
-            'post_cut_delay':  self.post_cut_delay.get(),
-            'pierce_z_height': self.pierce_z_height.get(),
-            'cut_z_height':    self.cut_z_height.get(),
-        }
+        speed = self.feed_rate.get().strip()
+        try:
+            float(speed)
+        except ValueError:
+            messagebox.showwarning('警告', 'カット速度が数値ではありません')
+            return
+        self._thickness_speeds[key] = speed
+        self._save_settings_quiet()
+        self._refresh_thickness_list(select=key)
+        self._log(f'💾 板厚 {key}mm = カット速度 {speed} mm/min を登録しました', 'info')
+
+    def _delete_thickness(self):
+        t = self._thickness_var.get().strip()
+        if t not in self._thickness_speeds:
+            messagebox.showwarning('警告', '登録済みの板厚を選択してください')
+            return
+        if not messagebox.askyesno('確認', f'板厚 {t}mm の登録を削除しますか？'):
+            return
+        del self._thickness_speeds[t]
+        self._save_settings_quiet()
+        self._refresh_thickness_list(select='')
+
+    def _save_settings_quiet(self):
+        """設定と板厚テーブルをエラー表示なしで保存する"""
         try:
             raw = {k: str(v) for k, v in self._get_settings().items()}
-            settings_manager.save(raw, self._presets)
+            settings_manager.save(raw, self._thickness_speeds)
         except Exception:
             pass
-        self._refresh_preset_list()
-        self._preset_var.set(name)
-        messagebox.showinfo('保存完了', f'プリセット「{name}」を保存しました。')
-
-    def _delete_preset(self):
-        name = self._preset_var.get()
-        if not name:
-            messagebox.showwarning('警告', 'プリセットを選択してください')
-            return
-        if name not in self._presets:
-            messagebox.showwarning('警告', f'プリセット「{name}」が見つかりません')
-            return
-        if not messagebox.askyesno('確認', f'プリセット「{name}」を削除しますか？'):
-            return
-        del self._presets[name]
-        try:
-            raw = {k: str(v) for k, v in self._get_settings().items()}
-            settings_manager.save(raw, self._presets)
-        except Exception:
-            pass
-        self._refresh_preset_list()
-        self._preset_var.set(self._preset_cb['values'][0] if self._preset_cb['values'] else '')
-        messagebox.showinfo('削除完了', f'プリセット「{name}」を削除しました。')
 
     # ------------------------------------------------------------------ control tab
     def _build_control_tab(self, parent):
         pf = ttk.LabelFrame(parent, text='現在のトーチ位置')
-        pf.pack(fill=tk.X, padx=5, pady=(5, 5))
+        pf.pack(fill=tk.X, padx=5, pady=(2, 2))
 
         grid = ttk.Frame(pf)
-        grid.pack(padx=10, pady=6)
-        font_label = ('', 13, 'bold')
-        font_value = ('Courier', 14, 'bold')
+        grid.pack(padx=10, pady=2)
+        font_label = ('', 10, 'bold')
+        font_value = ('Courier', 11, 'bold')
 
         ttk.Label(grid, text='X :', font=font_label).grid(row=0, column=0, sticky=tk.E, padx=4)
         self.pos_x_label = ttk.Label(grid, text='    0.000 mm',
@@ -981,14 +960,14 @@ class PlasmaCamApp:
         self.pos_z_label.grid(row=2, column=1, sticky=tk.W)
 
         self.grbl_state_label = ttk.Label(grid, text='状態: --',
-                                          font=('', 10), foreground='gray')
-        self.grbl_state_label.grid(row=3, column=0, columnspan=2, pady=(6, 0))
+                                          font=('', 9), foreground='gray')
+        self.grbl_state_label.grid(row=3, column=0, columnspan=2, pady=(2, 0))
 
         step_f = ttk.LabelFrame(parent, text='移動量 (mm)')
-        step_f.pack(fill=tk.X, padx=5, pady=(0, 5))
+        step_f.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         step_row = ttk.Frame(step_f)
-        step_row.pack(pady=4, fill=tk.X, padx=6)
+        step_row.pack(pady=1, fill=tk.X, padx=6)
         ttk.Label(step_row, text='XY:').pack(side=tk.LEFT)
         self.jog_step = tk.StringVar(value='10')
         ttk.Entry(step_row, textvariable=self.jog_step, width=6).pack(side=tk.LEFT, padx=3)
@@ -999,7 +978,7 @@ class PlasmaCamApp:
 
         # Z軸専用移動距離
         z_step_row = ttk.Frame(step_f)
-        z_step_row.pack(fill=tk.X, padx=6, pady=(0, 2))
+        z_step_row.pack(fill=tk.X, padx=6, pady=(0, 1))
         ttk.Label(z_step_row, text='Z :', foreground='#00897B',
                   font=('', 9, 'bold')).pack(side=tk.LEFT)
         self.jog_step_z = tk.StringVar(value='0.5')
@@ -1012,29 +991,29 @@ class PlasmaCamApp:
                    command=lambda: self._change_step_z(10)).pack(side=tk.LEFT, padx=1)
 
         speed_row = ttk.Frame(step_f)
-        speed_row.pack(fill=tk.X, padx=6, pady=(0, 4))
+        speed_row.pack(fill=tk.X, padx=6, pady=(0, 2))
         ttk.Label(speed_row, text='速度 (mm/min):').pack(side=tk.LEFT)
         self.jog_speed = tk.StringVar(value='3000')
         ttk.Entry(speed_row, textvariable=self.jog_speed, width=8).pack(side=tk.LEFT, padx=4)
 
         jf = ttk.LabelFrame(parent, text='ジョグ（手動移動）')
-        jf.pack(fill=tk.X, padx=5, pady=(0, 5))
+        jf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         btn_grid = ttk.Frame(jf)
-        btn_grid.pack(pady=8)
+        btn_grid.pack(pady=2)
         W = 5
 
         # XY ジョグ
         ttk.Button(btn_grid, text='Y+', width=W,
-                   command=lambda: self._jog(0, 1, 0)).grid(row=0, column=1, padx=3, pady=3)
+                   command=lambda: self._jog(0, 1, 0)).grid(row=0, column=1, padx=3, pady=1)
         ttk.Button(btn_grid, text='X-', width=W,
-                   command=lambda: self._jog(-1, 0, 0)).grid(row=1, column=0, padx=3, pady=3)
+                   command=lambda: self._jog(-1, 0, 0)).grid(row=1, column=0, padx=3, pady=1)
         ttk.Button(btn_grid, text='⌂\n原点へ', width=W,
-                   command=self._goto_origin).grid(row=1, column=1, padx=3, pady=3)
+                   command=self._goto_origin).grid(row=1, column=1, padx=3, pady=1)
         ttk.Button(btn_grid, text='X+', width=W,
-                   command=lambda: self._jog(1, 0, 0)).grid(row=1, column=2, padx=3, pady=3)
+                   command=lambda: self._jog(1, 0, 0)).grid(row=1, column=2, padx=3, pady=1)
         ttk.Button(btn_grid, text='Y-', width=W,
-                   command=lambda: self._jog(0, -1, 0)).grid(row=2, column=1, padx=3, pady=3)
+                   command=lambda: self._jog(0, -1, 0)).grid(row=2, column=1, padx=3, pady=1)
 
         # Z軸ジョグ（右側・独自移動距離使用）
         ttk.Separator(btn_grid, orient=tk.VERTICAL).grid(
@@ -1042,22 +1021,24 @@ class PlasmaCamApp:
         ttk.Label(btn_grid, text='Z', font=('', 9, 'bold'),
                   foreground='#00897B').grid(row=0, column=4, padx=2)
         ttk.Button(btn_grid, text='Z+', width=W,
-                   command=lambda: self._jog(0, 0, 1)).grid(row=1, column=4, padx=3, pady=3)
+                   command=lambda: self._jog(0, 0, 1)).grid(row=1, column=4, padx=3, pady=1)
         ttk.Button(btn_grid, text='Z-', width=W,
-                   command=lambda: self._jog(0, 0, -1)).grid(row=2, column=4, padx=3, pady=3)
+                   command=lambda: self._jog(0, 0, -1)).grid(row=2, column=4, padx=3, pady=1)
 
         mf = ttk.LabelFrame(parent, text='マシン制御')
-        mf.pack(fill=tk.X, padx=5, pady=(0, 5))
+        mf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
-        ttk.Button(mf, text='🔓 アラーム解除  ($X)',
-                   command=self._unlock).pack(fill=tk.X, padx=5, pady=2)
-        ttk.Button(mf, text='原点復帰  ($H)',
-                   command=self._home).pack(fill=tk.X, padx=5, pady=2)
+        unlock_row = ttk.Frame(mf)
+        unlock_row.pack(fill=tk.X, padx=5, pady=1)
+        ttk.Button(unlock_row, text='🔓 アラーム解除 ($X)',
+                   command=self._unlock).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 2))
+        ttk.Button(unlock_row, text='原点復帰 ($H)',
+                   command=self._home).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2, 0))
         ttk.Button(mf, text='ここを原点にする  (G92 X0 Y0)',
-                   command=self._set_origin).pack(fill=tk.X, padx=5, pady=2)
+                   command=self._set_origin).pack(fill=tk.X, padx=5, pady=1)
 
         btn_row = ttk.Frame(mf)
-        btn_row.pack(fill=tk.X, padx=5, pady=(2, 2))
+        btn_row.pack(fill=tk.X, padx=5, pady=1)
         ttk.Button(btn_row, text='一時停止  (!)',
                    command=self._feed_hold).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
         ttk.Button(btn_row, text='再開  (~)',
@@ -1065,7 +1046,7 @@ class PlasmaCamApp:
 
         # 停止ボタン（Ctrl+X ソフトリセット）
         stop_f = tk.Frame(mf, bg='#b71c1c')
-        stop_f.pack(fill=tk.X, padx=5, pady=(0, 4))
+        stop_f.pack(fill=tk.X, padx=5, pady=(0, 2))
         self._stop_reset_btn = tk.Button(
             stop_f, text='⏹ 停止  (Del / Esc)',
             bg='#c62828', fg='white', activebackground='#8b0000',
@@ -1075,21 +1056,24 @@ class PlasmaCamApp:
         self._stop_reset_btn.pack(fill=tk.X, padx=1, pady=1)
 
         sf2 = ttk.LabelFrame(parent, text='Gコード送信')
-        sf2.pack(fill=tk.X, padx=5, pady=(0, 5))
+        sf2.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         ttk.Checkbutton(
             sf2, text='現在のトーチ位置を起点に切断する (送信前にG92 X0 Y0)',
             variable=self.cut_from_current_pos
-        ).pack(fill=tk.X, padx=5, pady=(2, 0))
+        ).pack(fill=tk.X, padx=5, pady=(1, 0))
+
+        ttk.Button(sf2, text='⬜ フレーム試走（トーチOFF）',
+                   command=self._frame_test_run).pack(fill=tk.X, padx=5, pady=(2, 1))
 
         self.send_btn = ttk.Button(sf2, text='Gコードを機械に送信',
                                    command=self._send_gcode, state=tk.DISABLED)
-        self.send_btn.pack(fill=tk.X, padx=5, pady=2)
+        self.send_btn.pack(fill=tk.X, padx=5, pady=1)
         self.progress = ttk.Progressbar(sf2, mode='determinate')
-        self.progress.pack(fill=tk.X, padx=5, pady=(0, 2))
-        self.stop_btn = ttk.Button(sf2, text='緊急停止  (M5 + !)',
-                                   command=self._emergency_stop, state=tk.DISABLED)
-        self.stop_btn.pack(fill=tk.X, padx=5, pady=(0, 5))
+        self.progress.pack(fill=tk.X, padx=5, pady=(0, 1))
+        self.stop_btn = ttk.Button(sf2, text='緊急停止  (即時トーチOFF)',
+                                   command=self._soft_reset, state=tk.DISABLED)
+        self.stop_btn.pack(fill=tk.X, padx=5, pady=(0, 3))
 
         # GRBLコンソールは右パネルの「コンソール表示」に統合済み
 
@@ -1102,46 +1086,6 @@ class PlasmaCamApp:
         self.file_listbox.delete(0, tk.END)
         for e in self.dxf_entries:
             self.file_listbox.insert(tk.END, f"{e['name']}  ({len(e['paths'])}パス)")
-        self._update_path_listbox()
-
-    def _update_path_listbox(self):
-        """パス一覧リストボックスを再構築"""
-        if not hasattr(self, 'path_listbox'):
-            return
-        self.path_listbox.delete(0, tk.END)
-        self._path_list_data = []   # (entry, path_idx, sx, sy)
-        from gcode_generator import _hierarchical_order
-        for entry in self.dxf_entries:
-            ox = entry.get('offset_x', 0.0)
-            oy = entry.get('offset_y', 0.0)
-            try:
-                order, inner_flags = _hierarchical_order(entry['paths'], ox, oy)
-            except Exception:
-                order = list(range(len(entry['paths'])))
-                inner_flags = [False]*len(entry['paths'])
-            for seq, pidx in enumerate(order):
-                path = entry['paths'][pidx]
-                ptype = '穴' if inner_flags[pidx] else '外形'
-                if path.segments:
-                    sx = round(path.segments[0].start[0] + ox, 2)
-                    sy = round(path.segments[0].start[1] + oy, 2)
-                    label = f'{seq+1:>2}. [{ptype}] X{sx:7.2f} Y{sy:7.2f}  {entry["name"]}'
-                    self.path_listbox.insert(tk.END, label)
-                    self._path_list_data.append((entry, pidx, sx, sy))
-
-    def _goto_selected_path(self):
-        """選択パスの開始点へ即移動（確認なし）"""
-        if not hasattr(self, 'path_listbox'):
-            return
-        sel = self.path_listbox.curselection()
-        if not sel:
-            messagebox.showinfo('未選択', 'パスを選択してください')
-            return
-        if not self.ser or not self.ser.is_open:
-            messagebox.showwarning('未接続', '先に接続してください')
-            return
-        _, _, sx, sy = self._path_list_data[sel[0]]
-        self._send_serial(f'G0 X{sx:.3f} Y{sy:.3f}')
 
     def _update_info_label(self):
         if not self.dxf_entries:
@@ -1153,17 +1097,77 @@ class PlasmaCamApp:
             for e in self.dxf_entries
         )
         self.info_label.config(
-            text=f'ファイル数: {len(self.dxf_entries)}\n'
-                 f'総パス数: {total}\n'
-                 f'閉じたパス: {n_closed}'
+            text=f'ファイル: {len(self.dxf_entries)}  '
+                 f'パス: {total}  閉: {n_closed}'
         )
 
+    # ------------------------------------------------------------------ scale (拡大縮小)
     def _on_file_select(self, event=None):
         idx = self._selected_entry_idx()
         if idx is not None and idx < len(self.dxf_entries):
-            e = self.dxf_entries[idx]
-            self.offset_x.set(f"{e['offset_x']:.1f}")
-            self.offset_y.set(f"{e['offset_y']:.1f}")
+            self.scale_var.set(f"{self.dxf_entries[idx].get('scale', 1.0):.2f}")
+
+    def _scale_step(self, delta):
+        idx = self._selected_entry_idx()
+        if idx is None or not self.dxf_entries:
+            messagebox.showwarning('警告', 'ファイルを選択してください')
+            return
+        entry = self.dxf_entries[idx]
+        target = round(entry.get('scale', 1.0) + delta, 4)
+        self._set_entry_scale(entry, target)
+
+    def _apply_scale_input(self):
+        idx = self._selected_entry_idx()
+        if idx is None or not self.dxf_entries:
+            messagebox.showwarning('警告', 'ファイルを選択してください')
+            return
+        try:
+            target = float(self.scale_var.get())
+        except ValueError:
+            messagebox.showwarning('警告', '倍率は数値で入力してください（例: 1.5）')
+            return
+        self._set_entry_scale(self.dxf_entries[idx], target)
+
+    def _set_entry_scale(self, entry, target):
+        """entryを元サイズ×target倍にする（図形の中心位置は動かさない）"""
+        if not (0.01 <= target <= 100):
+            messagebox.showwarning('警告', '倍率は 0.01〜100 の範囲で指定してください')
+            self.scale_var.set(f"{entry.get('scale', 1.0):.2f}")
+            return
+        cur = entry.get('scale', 1.0)
+        factor = target / cur
+        if abs(factor - 1.0) > 1e-9:
+            self._scale_entry_geometry(entry, factor)
+            entry['scale'] = target
+            self._cam_plan = None  # 座標が変わるのでCAM計画を再計算させる
+            self._draw_paths()
+            self._log(f"🔍 {entry['name']} を {target:.2f}倍に変更", 'info')
+        self.scale_var.set(f'{target:.2f}')
+
+    @staticmethod
+    def _scale_entry_geometry(entry, factor):
+        """図形座標をbbox中心固定でfactor倍に変換する（円弧は中心と半径のみ）"""
+        pts = [p for path in entry['paths'] for p in path.get_display_points()]
+        if not pts:
+            return
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+
+        def sp(p):
+            return (cx + (p[0] - cx) * factor, cy + (p[1] - cy) * factor)
+
+        for path in entry['paths']:
+            for seg in path.segments:
+                seg.start = sp(seg.start)
+                seg.end = sp(seg.end)
+                if seg.type == 'arc':
+                    acx, acy, r, sa, ea, ccw = seg.data
+                    seg.data = (*sp((acx, acy)), r * factor, sa, ea, ccw)
+                else:
+                    seg.data = (seg.start, seg.end)
+            path._cache = {}
 
     def _delete_selected_file(self):
         idx = self._selected_entry_idx()
@@ -1180,8 +1184,7 @@ class PlasmaCamApp:
             self.file_listbox.selection_set(new_idx)
             self._on_file_select()
         else:
-            self.offset_x.set('0')
-            self.offset_y.set('0')
+            self.scale_var.set('1.00')
         self._draw_paths()
         self._update_info_label()
 
@@ -1241,7 +1244,9 @@ class PlasmaCamApp:
     def _connect_thread(self, port):
         try:
             baud = int(self.baud_var.get())
-            ser = serial.Serial(port, baud, timeout=0.2)
+            # write_timeout: ノイズ等でUSBが応答しなくなったとき
+            # write() が無期限ブロックしてアプリごと固まるのを防ぐ
+            ser = serial.Serial(port, baud, timeout=0.2, write_timeout=1)
             time.sleep(2)
             ser.flushInput()
             ser.write(b'\r\n')
@@ -1298,6 +1303,24 @@ class PlasmaCamApp:
         self.stop_btn.config(state=tk.DISABLED)
         self.progress['value'] = 0
 
+    def _on_serial_lost(self):
+        """USB切断などでシリアルが失われたときの後始末（GUIスレッドで呼ぶ）"""
+        self.polling = False
+        self.streaming = False
+        try:
+            if self.ser:
+                self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
+        self.connect_btn.config(text='接続', state=tk.NORMAL)
+        self.conn_status.config(text='⚠ 接続が切れました (USB/ノイズ)', foreground='red')
+        self.send_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.DISABLED)
+        self.progress['value'] = 0
+        self._log('❌ シリアル接続が切断されました。'
+                  'USBケーブル・ノイズ対策を確認して再接続してください', 'error')
+
     def _send_serial(self, cmd: str):
         """GUIスレッドからノンブロッキング送信 — キューに積むだけ"""
         if not self.ser or not self.ser.is_open:
@@ -1306,22 +1329,32 @@ class PlasmaCamApp:
         self._log_terminal(f'>>> {cmd.strip()}', 'send')
 
     def _send_realtime(self, byte: bytes):
-        """リアルタイム1バイトコマンド（!～など）— 即時送信・ほぼノンブロッキング"""
+        """リアルタイム1バイトコマンド（! ~ Ctrl-X など）— 即時送信。
+
+        GRBLのリアルタイムコマンドは行データの途中に混ざっても
+        正しく抜き取って処理される仕様のため、serial_lock は取らない。
+        ロックを取るとストリーミング中の readline(最大2秒)を待たされ、
+        停止操作が遅れてしまう。
+        """
         if not self.ser or not self.ser.is_open:
             return
-        with self.serial_lock:
+        try:
             self.ser.write(byte)
+        except Exception as e:
+            self._log_terminal(f'⚠ リアルタイムコマンド送信失敗: {e}', 'error')
 
     def _flush_tx_queue(self):
-        """ポーリングスレッドのみが呼ぶ — キューのコマンドをシリアルに書き出す"""
+        """ポーリングスレッドのみが呼ぶ — キューのコマンドをシリアルに書き出す。
+
+        書き込み失敗(SerialException)は握りつぶさず呼び出し元へ伝播させる
+        （_poll_thread がUSB切断として検知・表示する）。
+        """
         while not self._tx_queue.empty():
             try:
                 kind, data = self._tx_queue.get_nowait()
-                self.ser.write((data + '\n').encode())
             except queue.Empty:
                 break
-            except Exception:
-                pass
+            self.ser.write((data + '\n').encode())
 
     # ------------------------------------------------------------------ terminal log (コンソール表示に統合)
     def _log_terminal(self, text, tag=None):
@@ -1413,6 +1446,12 @@ class PlasmaCamApp:
                     if line:
                         self._handle_grbl_line(line)
 
+            except serial.SerialException:
+                # USB切断（プラズマノイズで多発しやすい）を検知して表示する。
+                # ユーザー操作による切断(_disconnect)なら polling=False なので黙って終了
+                if self.polling:
+                    self.root.after(0, self._on_serial_lost)
+                break
             except Exception:
                 rx_buf = ''
 
@@ -1445,28 +1484,6 @@ class PlasmaCamApp:
             self.jog_step_z.set(f'{val:.0f}' if val >= 1 else f'{val:.2f}')
         except ValueError:
             self.jog_step_z.set('0.5')
-
-    def _change_offset(self, axis, delta):
-        idx = self._selected_entry_idx()
-        if idx is None or not self.dxf_entries:
-            return
-        e = self.dxf_entries[idx]
-        key = 'offset_x' if axis == 'x' else 'offset_y'
-        e[key] = round(e[key] + delta, 1)
-        var = self.offset_x if axis == 'x' else self.offset_y
-        var.set(f"{e[key]:.1f}")
-        self._draw_paths()
-
-    def _apply_offset(self):
-        idx = self._selected_entry_idx()
-        if idx is None or not self.dxf_entries:
-            return
-        try:
-            self.dxf_entries[idx]['offset_x'] = float(self.offset_x.get())
-            self.dxf_entries[idx]['offset_y'] = float(self.offset_y.get())
-        except ValueError:
-            pass
-        self._draw_paths()
 
     # ------------------------------------------------------------------ jog / machine
     _JOG_MIN_INTERVAL = 0.15   # 最小ジョグ間隔(秒) — これより速い連打は無視
@@ -1505,6 +1522,73 @@ class PlasmaCamApp:
             return
         self._send_serial('G90 G0 X0 Y0')
 
+    def _frame_test_run(self):
+        """切断範囲の外枠をトーチOFFのままなぞる試走。
+        鉄板のどのあたりを使うかを切断前に確認するための機能。"""
+        if not self.dxf_entries:
+            messagebox.showwarning('警告', 'DXFファイルを先に開いてください')
+            return
+        if not self.ser or not self.ser.is_open:
+            messagebox.showwarning('警告', '先に接続してください')
+            return
+        if self.streaming:
+            messagebox.showwarning('警告', '切断中は実行できません')
+            return
+
+        xs, ys = [], []
+        for entry in self.dxf_entries:
+            ox, oy = entry['offset_x'], entry['offset_y']
+            for path in entry['paths']:
+                for p in path.get_display_points():
+                    xs.append(p[0] + ox)
+                    ys.append(p[1] + oy)
+        if not xs:
+            messagebox.showwarning('警告', 'なぞれるパスがありません')
+            return
+
+        # 外形のピアスはbboxの外側に入るため、リードイン分の余白を持たせる
+        try:
+            margin = float(self.lead_in_length.get())
+        except ValueError:
+            margin = 0.0
+        xmin, xmax = min(xs) - margin, max(xs) + margin
+        ymin, ymax = min(ys) - margin, max(ys) + margin
+
+        try:
+            speed = int(float(self.jog_speed.get()))
+        except ValueError:
+            speed = 2000
+
+        cmds = ['M5',
+                'G21 G90',
+                f'G0 X{xmin:.3f} Y{ymin:.3f}',
+                f'G1 X{xmax:.3f} Y{ymin:.3f} F{speed}',
+                f'G1 X{xmax:.3f} Y{ymax:.3f}',
+                f'G1 X{xmin:.3f} Y{ymax:.3f}',
+                f'G1 X{xmin:.3f} Y{ymin:.3f}',
+                'G0 X0 Y0']
+
+        if self.cut_from_current_pos.get():
+            # 本番と同じく「現在のトーチ位置＝最初の切断点」の座標系で枠をなぞり、
+            # 最後はG92を解除してから真の原点へ戻る（_send_gcodeと同じ手順）
+            try:
+                gcode = self._build_gcode(self._get_settings())
+                fx, fy = self._find_first_xy(
+                    [l.strip() for l in gcode.split('\n')])
+            except Exception:
+                fx = fy = None
+            if fx is None:
+                messagebox.showwarning('警告', '切断開始点が計算できませんでした')
+                return
+            cmds = ([f'G92 X{fx:.3f} Y{fy:.3f}'] + cmds[:-1]
+                    + ['G92.1', 'G0 X0 Y0'])
+
+        self._log(f'⬜ フレーム試走: X {xmin:.1f}〜{xmax:.1f}  '
+                  f'Y {ymin:.1f}〜{ymax:.1f}  '
+                  f'(余白{margin:.1f}mm, F{speed})', 'info')
+        for c in cmds:
+            self._send_serial(c)
+
     def _unlock(self):
         if not self.ser or not self.ser.is_open:
             messagebox.showwarning('警告', '先に接続してください')
@@ -1535,13 +1619,6 @@ class PlasmaCamApp:
     def _resume(self):
         self._send_realtime(b'~')
 
-    def _emergency_stop(self):
-        self.streaming = False
-        self._send_realtime(b'!')
-        self._send_serial('M5')
-        self.send_btn.config(state=tk.NORMAL)
-        self.progress['value'] = 0
-
     def _find_first_xy(self, lines):
         """Gコード行リストから最初のX,Y両方を含む行のXY座標を返す。
         見つからなければ (None, None)。"""
@@ -1555,6 +1632,16 @@ class PlasmaCamApp:
             if mx and my:
                 return float(mx.group(1)), float(my.group(1))
         return None, None
+
+    # ノイズで破損した行をスキップしてよいのは「XY平面の移動だけの行」に限る。
+    # G90/G91/G92(座標系)・Z移動・M系(トーチ)・G4(待機)・$系は、
+    # 1行欠けると以降の座標やトーチ状態が全部狂うためスキップ禁止。
+    _SKIPPABLE_RE = re.compile(
+        r'^(?:G0?[0123]\s*)?(?:[XYIJF]-?\d+\.?\d*\s*)+$')
+
+    def _is_skippable_line(self, line):
+        """破損時にスキップしても安全な行か（XY移動のみの行だけTrue）"""
+        return bool(self._SKIPPABLE_RE.match(line.strip().upper()))
 
     # ------------------------------------------------------------------ G-code streaming
     def _send_gcode(self):
@@ -1627,8 +1714,9 @@ class PlasmaCamApp:
         line_lens  = []     # 各行のバイト数
         error_msg  = None
         timeout_count = 0   # 連続タイムアウト回数
-        error_skip_count = 0  # ノイズ起因エラーでスキップした行数
-        MAX_ERROR_SKIP = 5    # これを超えたら異常と判断して停止
+        error_skip_count = 0  # 連続でスキップした行数（ok受信でリセット）
+        skipped_total = 0     # ジョブ全体でスキップした行数（完了報告用）
+        MAX_ERROR_SKIP = 5    # 連続でこれを超えたら異常と判断して停止
 
         self.ser.timeout = 2  # ストリーミング中は少し長め
         self.ser.reset_input_buffer()  # 残留データをクリア（ポーリング応答など）
@@ -1662,6 +1750,15 @@ class PlasmaCamApp:
 
                 if not resp:
                     timeout_count += 1
+                    # 応答が2回連続(約4秒)途絶えたら ? で生存確認する。
+                    # 長い直線切断中やHold中は ok が数十秒来ないことがあり、
+                    # 従来はそれだけで30秒タイムアウト停止していた。
+                    # 動いていれば <Run...> 等が返り、誤停止を防げる。
+                    if timeout_count >= 2:
+                        try:
+                            self.ser.write(b'?')
+                        except Exception:
+                            pass
                     waiting = self.ser.in_waiting
                     if timeout_count == 5:
                         self.root.after(0, lambda n=ack_count, s=sent_count, w=waiting:
@@ -1677,6 +1774,7 @@ class PlasmaCamApp:
                                             f'  → USBケーブルまたはGRBL接続を確認してください', 'error'))
                         break
                     continue
+                prev_timeouts = timeout_count   # 直前まで応答が途絶えていたか
                 timeout_count = 0
 
                 r_low = resp.lower()
@@ -1685,6 +1783,7 @@ class PlasmaCamApp:
                     if line_lens:
                         buf_used -= line_lens.pop(0)
                     ack_count += 1
+                    error_skip_count = 0   # 正常応答が来たら連続カウントを戻す
                     pct = int(ack_count / total * 100)
                     self.root.after(0, lambda v=pct: self.progress.configure(value=v))
                     # 節目ごとに進捗をコンソールに表示
@@ -1694,14 +1793,15 @@ class PlasmaCamApp:
 
                 elif r_low.startswith('error'):
                     err_line = lines[ack_count] if ack_count < total else '?'
-                    # トーチ制御(M3/M5/M8/M9)・ピアス待機(G4)が化けた場合は
-                    # 切断品質と安全に直結するため停止する。
-                    # それ以外(G1移動など)はノイズによる1行破損とみなし、
-                    # スキップして切断を続行する（軌跡への影響は軽微）。
-                    critical = bool(re.search(r'\bM0?[3589]\b|\bG0?4\b',
-                                              err_line.upper()))
+                    # XY移動だけの行はノイズによる1行破損とみなして
+                    # スキップし切断を続行する（軌跡が僅かに直線化するだけ）。
+                    # それ以外（トーチ制御M3/M5・待機G4・座標系G90/G91/G92・
+                    # Z移動・$系）は1行欠けると以降の高さ/座標/トーチ状態が
+                    # 全部狂うため必ず停止する。
+                    skippable = self._is_skippable_line(err_line)
                     error_skip_count += 1
-                    if not critical and error_skip_count <= MAX_ERROR_SKIP:
+                    if skippable and error_skip_count <= MAX_ERROR_SKIP:
+                        skipped_total += 1
                         if line_lens:
                             buf_used -= line_lens.pop(0)
                         ack_count += 1
@@ -1715,9 +1815,10 @@ class PlasmaCamApp:
                     ctx = '\n'.join(
                         f'  {">>>" if i == ack_count else "   "} [{i+1}] {lines[i]}'
                         for i in range(ctx_start, ctx_end))
-                    reason = ('トーチ制御コマンドが破損したため停止しました'
-                              if critical else
-                              f'エラーが{MAX_ERROR_SKIP}回を超えたため停止しました')
+                    reason = (f'エラーが連続{MAX_ERROR_SKIP}回を超えたため停止しました'
+                              if skippable else
+                              'スキップできない行（トーチ制御・座標系・Z移動など）が'
+                              '破損したため停止しました')
                     error_msg = (f'行 {ack_count+1}: {err_line}\n'
                                  f'エラー: {resp}\n{reason}\n\n'
                                  f'前後のコマンド:\n{ctx}')
@@ -1727,10 +1828,29 @@ class PlasmaCamApp:
 
                 elif 'alarm' in r_low:
                     # ALARMはGRBLを即ロックする → error:9で後続コマンドが全滅するため停止
+                    # （? への応答 <Alarm|...> もここで捕捉して停止する）
                     error_msg = f'GRBL ALARM: {resp}\n行 {ack_count+1} 付近で発生'
                     self.root.after(0, lambda r=resp, n=ack_count+1:
                                     self._log(f'🔴🔴🔴 ALARM発生 (行{n}付近): {r}', 'error'))
                     break
+
+                elif resp.startswith('<'):
+                    # ? 生存確認への応答（状態レポート）— 位置と状態を画面に反映
+                    self._parse_position(resp)
+                    self._parse_grbl_state(resp)
+                    # 応答が途絶えていたのにGRBLはIdle(待機中)
+                    # → 送信済みの行は全部処理済みで、ok がノイズで化けて
+                    #   消えたということ。行数カウントを実態に合わせて復旧する
+                    #   （従来はこのズレが「最後のok待ちで30秒タイムアウト停止」
+                    #   になっていた）
+                    if resp.startswith('<Idle') and prev_timeouts >= 2 and line_lens:
+                        lost = len(line_lens)
+                        ack_count += lost
+                        line_lens.clear()
+                        buf_used = 0
+                        self.root.after(0, lambda n=lost: self._log(
+                            f'♻ ok応答{n}件がノイズで欠落 → 行数カウントを復旧して続行',
+                            'info'))
 
                 elif resp:
                     self.root.after(0, lambda r=resp: self._log(f'<<< {r}', 'recv'))
@@ -1741,10 +1861,23 @@ class PlasmaCamApp:
                             self._log(f'💥 例外: {m}', 'error'))
         finally:
             self.streaming = False
+            # ストリーミング中に押されたジョグ等の残留コマンドを捨てる
+            # （終了直後にまとめて送信されて機械が勝手に動くのを防ぐ）
+            while not self._tx_queue.empty():
+                try:
+                    self._tx_queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self.ser.timeout = 0.2   # 通常ポーリング用に戻す
+            except Exception:
+                pass
             completed = not error_msg
             if completed:
-                self.root.after(0, lambda:
-                                self._log(f'✅ 送信完了 (全{total}行)', 'info'))
+                done_msg = f'✅ 送信完了 (全{total}行)'
+                if skipped_total:
+                    done_msg += f'  ⚠ うち{skipped_total}行はノイズ破損でスキップ'
+                self.root.after(0, lambda m=done_msg: self._log(m, 'info'))
             else:
                 self.root.after(0, lambda m=error_msg:
                                 messagebox.showerror('GRBLエラー', m))
@@ -1825,6 +1958,7 @@ class PlasmaCamApp:
                 'paths': paths,
                 'offset_x': ox,
                 'offset_y': oy,
+                'scale': 1.0,
                 'path_types': path_types,
             })
 
@@ -1880,6 +2014,7 @@ class PlasmaCamApp:
                 'paths': paths,
                 'offset_x': init_ox,
                 'offset_y': init_oy,
+                'scale': 1.0,
                 'path_types': path_types,  # キャッシュ
             })
             self._cam_plan = None  # DXF変更時はCAM計画をリセット
@@ -2061,6 +2196,8 @@ class PlasmaCamApp:
                 s = s[:s.index(';')].strip()
             up = s.upper()
 
+            if up.startswith('M30'):
+                continue   # プログラム終了。M3(トーチON)と誤認しない
             if up.startswith('M3'):
                 torch_on = True
                 continue
@@ -2540,7 +2677,6 @@ class PlasmaCamApp:
             return
 
         self.apply_cam_plan(new_plan)
-        self._update_path_listbox()
         self._draw_paths()
 
         msg = f'CAM計画を読み込みました: {len(new_plan)}パス'
@@ -2626,14 +2762,13 @@ class PlasmaCamApp:
             '変更を保存するには「💾 設定を保存」を押してください')
 
     def _soft_reset(self):
-        """GRBL ソフトリセット (Ctrl+X) — 即時停止"""
+        """GRBL ソフトリセット (Ctrl+X) — 即時停止・トーチOFF"""
         if not self.ser or not self.ser.is_open:
             return
         self.streaming = False
-        # M5（トーチOFF）→ Ctrl+X（ソフトリセット）
-        self._send_realtime(b'!')        # まず一時停止
-        time.sleep(0.05)
-        self._tx_queue.put(('line', 'M5'))
+        # Ctrl+X はバッファ破棄と同時にスピンドル(トーチ)も即OFFする。
+        # M5 を先に送っても Hold 中は実行されない(モーション同期待ち)ため送らない。
+        self._send_realtime(b'!')        # まず減速停止
         time.sleep(0.05)
         self._send_realtime(b'\x18')     # Ctrl+X ソフトリセット
         self.root.after(0, lambda: self.send_btn.config(state=tk.DISABLED))
@@ -2646,7 +2781,7 @@ class PlasmaCamApp:
         """設定を今すぐ保存する"""
         try:
             raw = {k: str(v) for k, v in self._get_settings().items()}
-            settings_manager.save(raw, self._presets)
+            settings_manager.save(raw, self._thickness_speeds)
             self._log('💾 設定を保存しました', 'info')
         except ValueError:
             messagebox.showerror('エラー', '設定値に無効な数値があります')
@@ -2661,7 +2796,7 @@ class PlasmaCamApp:
         # 終了時に設定を自動保存
         try:
             raw = {k: str(v) for k, v in self._get_settings().items()}
-            settings_manager.save(raw, self._presets)
+            settings_manager.save(raw, self._thickness_speeds)
         except Exception:
             pass
         # 終了時にレイアウトを自動保存
@@ -3348,6 +3483,18 @@ class CamEditorWindow:
 
 
 if __name__ == '__main__':
+    try:  # タスクバーで他のPythonアプリと同じアイコンにまとめられないよう固有IDを設定
+        from ctypes import windll
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID('PlasmaCam')
+    except Exception:
+        pass
     root = TkinterDnD.Tk()
+    try:  # ウィンドウ・タスクバーに自分のアイコンを表示
+        import sys
+        # PyInstaller EXE時は展開先(_MEIPASS)、ソース実行時はこのファイルの場所
+        base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+        root.iconbitmap(os.path.join(base, 'plasma_cam.ico'))
+    except Exception:
+        pass
     app = PlasmaCamApp(root)
     root.mainloop()
