@@ -2793,20 +2793,25 @@ class PlasmaCamApp:
         """パスセグメントから直接アニメーション用移動リストを構築。
         アーク（R部）を正確に補間する。リードインも含む。"""
         from kerf_offset import compute_offset_points
-        from gcode_generator import _calc_lead_start_dir
+        from gcode_generator import (_calc_lead_start_dir, _common_settings,
+                                     _want_ccw, _orient_path, _orient_pts)
         try:
             kerf       = float(self.kerf_width.get())
             lead_in    = float(self.lead_in_length.get())
+            gp = _common_settings(self._get_settings())
         except Exception:
             kerf, lead_in = 0.0, 0.0
+            gp = {'hole_dir': 'asis', 'outer_dir': 'asis'}
 
         moves = []
 
         for item in plan:
             entry    = item['entry']
-            path     = item['path']
             is_inner = item.get('is_inner', False)
             leadin   = item.get('leadin', 'inside')
+            # Gコード生成と同じ「穴/外形の切る向き」にそろえる
+            want_ccw = _want_ccw(is_inner, gp)
+            path     = _orient_path(item['path'], want_ccw)
             ox = entry.get('offset_x', 0.0)
             oy = entry.get('offset_y', 0.0)
 
@@ -2814,7 +2819,9 @@ class PlasmaCamApp:
             off_pts_raw = None
             use_offset  = False
             if kerf > 0 and path.closed:
-                off_pts_raw = compute_offset_points(path, kerf, is_inner=is_inner, resolution=64)
+                off_pts_raw = _orient_pts(
+                    compute_offset_points(path, kerf, is_inner=is_inner, resolution=64),
+                    want_ccw)
                 if off_pts_raw and len(off_pts_raw) >= 2:
                     pts = [(p[0] + ox, p[1] + oy) for p in off_pts_raw]
                     use_offset = True
