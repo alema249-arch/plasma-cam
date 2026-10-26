@@ -6,7 +6,8 @@ Plasma CAM - Gコードジェネレーター
 import math
 import re
 from shapely.geometry import Polygon, Point
-from kerf_offset import compute_offset_points, compute_path_types
+from kerf_offset import compute_offset_points, compute_path_types, signed_area
+from dxf_reader import Path, reverse_segment
 
 # A軸をX軸に連動させる機能(main.py)がON のとき、円弧(G2/G3)だと追加軸(A)が
 # 始点→終点を直線的にしか追従できずガントリーが歪むため、円弧を直線近似に
@@ -82,11 +83,43 @@ def _common_settings(settings):
         # A軸をX軸に連動させる場合、円弧は直線近似に強制変換する必要がある
         'force_arc_as_lines': _parse_bool(settings.get('sync_a_to_x', False)),
         # コーナー減速（厚板用）。corner_speed が0なら無効。
+        # 切る向き。'ccw'=反時計回り / 'cw'=時計回り / 'asis'=そのまま
+        'hole_dir':         str(settings.get('hole_direction', 'asis')),
+        'outer_dir':        str(settings.get('outer_direction', 'asis')),
         'corner_speed':     float(settings.get('corner_speed', 0.0)),
         'corner_angle':     float(settings.get('corner_angle', 30.0)),
         'corner_dist':      float(settings.get('corner_dist', 3.0)),
         'corner_small_r':   float(settings.get('corner_small_r', 0.0)),
     }
+
+
+def _want_ccw(is_inner, p):
+    """穴/外形の設定から「反時計回りにしたいか」を返す。True=反時計, False=時計,
+    None=そのまま（向きを変えない）。"""
+    d = p['hole_dir'] if is_inner else p['outer_dir']
+    return {'ccw': True, 'cw': False}.get(d)
+
+
+def _orient_path(path, want_ccw):
+    """閉じたパスを指定の向きにそろえた Path を返す（既にその向きなら同じものを返す）。
+    逆向きにするときは線分の順番と各線分の向きを反転する。閉じた輪郭なので
+    始点は変わらない（リードインの位置は動かない）。"""
+    if want_ccw is None or not path.closed or not path.segments:
+        return path
+    area = signed_area(path.get_display_points())
+    if abs(area) < 1e-9 or (area > 0) == want_ccw:
+        return path
+    return Path([reverse_segment(s) for s in reversed(path.segments)], closed=True)
+
+
+def _orient_pts(pts, want_ccw):
+    """カーフ補正後の点列（閉じた輪郭）を指定の向きにそろえる。始点は変わらない。"""
+    if want_ccw is None or not pts or len(pts) < 4:
+        return pts
+    area = signed_area(pts)
+    if abs(area) < 1e-9 or (area > 0) == want_ccw:
+        return pts
+    return list(reversed(pts))
 
 
 def _parse_bool(v) -> bool:
@@ -136,8 +169,9 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
                                                  stencil=p['stencil'])
 
         for idx in order:
-            path     = paths[idx]
             is_inner = inner_flags[idx]
+            want_ccw = _want_ccw(is_inner, p)
+            path     = _orient_path(paths[idx], want_ccw)
             if not path.segments:
                 path_global_idx += 1
                 continue
@@ -158,7 +192,9 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
             else:
                 offset_pts = None
                 if kerf_width > 0 and path.closed:
-                    offset_pts = compute_offset_points(path, kerf_width, is_inner=is_inner)
+                    offset_pts = _orient_pts(
+                        compute_offset_points(path, kerf_width, is_inner=is_inner),
+                        want_ccw)
                 lead_start = _calc_lead_start(path, offset_pts, is_inner, lead_in_length, ox, oy)
                 if offset_pts and len(offset_pts) >= 2:
                     _write_offset_path(lines, offset_pts, fr, pierce_delay,
@@ -242,8 +278,9 @@ def generate_from_plan(plan: list, settings: dict) -> str:
         # 通常ピアス待機の長い方を使う。2つ目以降は通常のピアス待機。
         this_pierce = max(pierce_delay, first_fire) if i == 0 else pierce_delay
         entry    = item['entry']
-        path     = item['path']
         is_inner = item['is_inner']
+        want_ccw = _want_ccw(is_inner, p)
+        path     = _orient_path(item['path'], want_ccw)
         leadin   = item.get('leadin', 'inside')
         ox = entry.get('offset_x', 0.0)
         oy = entry.get('offset_y', 0.0)
@@ -267,7 +304,9 @@ def generate_from_plan(plan: list, settings: dict) -> str:
         else:
             offset_pts = None
             if kerf_width > 0 and path.closed:
-                offset_pts = compute_offset_points(path, kerf_width, is_inner=is_inner)
+                offset_pts = _orient_pts(
+                    compute_offset_points(path, kerf_width, is_inner=is_inner),
+                    want_ccw)
             lead_start = _calc_lead_start_dir(
                 path, offset_pts, leadin, lead_in_length, ox, oy)
             if offset_pts and len(offset_pts) >= 2:

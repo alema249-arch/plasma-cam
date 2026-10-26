@@ -814,6 +814,21 @@ class PlasmaCamApp:
                         variable=self.stencil_mode,
                         command=self._stencil_toggled).pack(side=tk.LEFT, padx=(8, 0))
 
+        # 切る向き（穴／外形）。Gコード上の向き（画面で見た向き）で指定する
+        self._DIR_LABELS = {'asis': 'そのまま', 'ccw': '反時計回り', 'cw': '時計回り'}
+        dir_f = ttk.Frame(sf)
+        dir_f.grid(row=6, column=0, columnspan=4, sticky='w', padx=6, pady=1)
+        self.hole_dir_var = tk.StringVar(
+            value=self._DIR_LABELS.get(s.get('hole_direction', 'asis'), 'そのまま'))
+        self.outer_dir_var = tk.StringVar(
+            value=self._DIR_LABELS.get(s.get('outer_direction', 'asis'), 'そのまま'))
+        ttk.Label(dir_f, text='穴の向き:', font=('', 8)).pack(side=tk.LEFT)
+        ttk.Combobox(dir_f, textvariable=self.hole_dir_var, width=9, state='readonly',
+                     values=list(self._DIR_LABELS.values())).pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Label(dir_f, text='外形の向き:', font=('', 8)).pack(side=tk.LEFT)
+        ttk.Combobox(dir_f, textvariable=self.outer_dir_var, width=9, state='readonly',
+                     values=list(self._DIR_LABELS.values())).pack(side=tk.LEFT, padx=2)
+
         # 説明ラベル（Z挙動＋発火タイミング）
         # wraplength: 長文でフレームの横幅が広がらないよう折り返す
         z_note = ttk.Label(sf,
@@ -2681,12 +2696,22 @@ class PlasmaCamApp:
             'cool_total_sec':   float(self.cool_total_sec_var.get()),
             # 初回発火の待ち(秒)。最初の穴だけ着火に要する時間を確保。0で無効
             'first_fire_sec':   float(self.first_fire_sec.get()),
+            # 切る向き: 'asis'(そのまま) / 'ccw'(反時計回り) / 'cw'(時計回り)
+            'hole_direction':   self._dir_key(self.hole_dir_var.get()),
+            'outer_direction':  self._dir_key(self.outer_dir_var.get()),
             # コーナー減速（厚板用）。corner_speed 0で無効
             'corner_speed':     float(self.corner_speed.get()),
             'corner_angle':     float(self.corner_angle.get()),
             'corner_dist':      float(self.corner_dist.get()),
             'corner_small_r':   float(self.corner_small_r.get()),
         }
+
+    def _dir_key(self, label):
+        """切る向きの表示名('反時計回り'など)を内部キー('ccw'など)に直す"""
+        for k, v in self._DIR_LABELS.items():
+            if v == label:
+                return k
+        return 'asis'
 
     def _stencil_toggled(self):
         """ステンシルモード切替: 穴/外形の判定が変わるためCAM計画を作り直す"""
