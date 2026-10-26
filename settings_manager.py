@@ -1,6 +1,8 @@
 import json, os
 
 SETTINGS_FILE = os.path.join(os.path.dirname(__file__), 'pierce_settings.json')
+# GRBL設定($$)のバックアップ保存先（ノイズ等で設定が化けたとき復元に使う）
+GRBL_BACKUP_FILE = os.path.join(os.path.dirname(__file__), 'grbl_backup.json')
 
 DEFAULT_SETTINGS = {
     'feed_rate':           '3000',
@@ -51,3 +53,21 @@ def save(settings: dict, thickness_speeds: dict):
                       f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f'設定保存失敗: {e}')
+
+
+def save_grbl(values: dict):
+    """GRBL設定($N=値)のバックアップを保存する。values は {'0':'10', '3':'1', ...}"""
+    with open(GRBL_BACKUP_FILE, 'w', encoding='utf-8') as f:
+        json.dump(values, f, ensure_ascii=False, indent=2)
+
+
+def load_grbl():
+    """GRBL設定バックアップを読む。無ければ None。"""
+    if not os.path.exists(GRBL_BACKUP_FILE):
+        return None
+    try:
+        with open(GRBL_BACKUP_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except Exception:
+        return None

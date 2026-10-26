@@ -4,8 +4,14 @@ Plasma CAM - Gコードジェネレーター
 リードイン: 接線の法線ベクトルで正確な方向を計算
 """
 import math
+import re
 from shapely.geometry import Polygon, Point
 from kerf_offset import compute_offset_points, compute_path_types
+
+# A軸をX軸に連動させる機能(main.py)がON のとき、円弧(G2/G3)だと追加軸(A)が
+# 始点→終点を直線的にしか追従できずガントリーが歪むため、円弧を直線近似に
+# 強制変換する。generate_gcode/generate_from_plan の先頭で設定される。
+_FORCE_ARC_AS_LINES = False
 
 # トーチ着火コマンド。
 # GRBL 1.1(可変スピンドル)ではS値が無いとPWM出力(D11/Z+端子)が0Vのままで
@@ -21,27 +27,29 @@ TORCH_ON = 'M3 S1000'
 #   残り待機 = COOL_TOTAL_SEC − 移動時間
 #   移動時間 = 前の切断終了位置から次の発火位置までの距離 ÷ COOL_G0_SPEED
 # 残りが 0 以下（移動だけで合計時間を使い切った）なら待機は入れない。
-# COOL_TOTAL_SEC を 0 にするとこの機能はオフ（従来どおり待機を挿入しない）。
-COOL_TOTAL_SEC = 8.0      # ← 合計インターバル秒数。変えるならここ
+# 合計秒数 cool_sec を 0 にするとこの機能はオフ（待機を挿入しない）＝
+# 物理スイッチでトーチを手動発火するときは、余計な冷却待ちが不要なのでオフにする。
+# 実際の秒数は設定 'cool_total_sec' で渡され、既定は下記 COOL_TOTAL_SEC。
+COOL_TOTAL_SEC = 8.0      # ← 合計インターバル秒数の既定値
 COOL_G0_SPEED  = 2000.0   # ← 移動時間の計算に使うG0速度 mm/min（実機 $110/$111 に合わせる）
 
 
-def _cool_dwell_sec(prev_end, next_target):
+def _cool_dwell_sec(prev_end, next_target, cool_sec):
     """前の切断終了位置 prev_end から次の発火位置 next_target への移動時間を
-    差し引いた「残り冷却秒数」を返す。
-    最初のパス(prev_end=None)・機能オフ・目標不明のときは 0。"""
-    if prev_end is None or next_target is None or COOL_TOTAL_SEC <= 0:
+    差し引いた「残り冷却秒数」を返す。cool_sec が合計インターバル秒数。
+    最初のパス(prev_end=None)・機能オフ(cool_sec<=0)・目標不明のときは 0。"""
+    if prev_end is None or next_target is None or cool_sec <= 0:
         return 0.0
     dist = math.hypot(next_target[0] - prev_end[0],
                       next_target[1] - prev_end[1])
     speed_mm_s = COOL_G0_SPEED / 60.0          # mm/min → mm/秒
     travel = dist / speed_mm_s if speed_mm_s > 0 else 0.0
-    return max(0.0, COOL_TOTAL_SEC - travel)
+    return max(0.0, cool_sec - travel)
 
 
-def _emit_cool_dwell(lines, prev_end, g0_target):
+def _emit_cool_dwell(lines, prev_end, g0_target, cool_sec):
     """移動(G0)直後に、残り冷却秒数ぶんの G4 待機を必要なら挿入する。"""
-    sec = _cool_dwell_sec(prev_end, g0_target)
+    sec = _cool_dwell_sec(prev_end, g0_target, cool_sec)
     if sec > 0.0005:
         lines.append(f'G4 P{sec:.3f}')
 
@@ -65,6 +73,19 @@ def _common_settings(settings):
         'cut_z_height':     float(settings.get('cut_z_height', 0.0)),
         'home_z_clearance': float(settings.get('home_z_clearance', 0.0)),
         'stencil':          _parse_bool(settings.get('stencil_mode', False)),
+        # 切断間の最短間隔(秒)。M5→次のM3をこの秒数以上に保つ（移動時間を差し引く）。
+        # プラズマが次の発火準備にかかる時間。0で無効。
+        'cool_total_sec':   float(settings.get('cool_total_sec', COOL_TOTAL_SEC)),
+        # 初回発火の待ち(秒)。最初の穴だけ、エアが出て実際に着火するまでの時間を
+        # ピアス待機として確保する。0で無効（通常のピアス待機のみ）。
+        'first_fire_sec':   float(settings.get('first_fire_sec', 0.0)),
+        # A軸をX軸に連動させる場合、円弧は直線近似に強制変換する必要がある
+        'force_arc_as_lines': _parse_bool(settings.get('sync_a_to_x', False)),
+        # コーナー減速（厚板用）。corner_speed が0なら無効。
+        'corner_speed':     float(settings.get('corner_speed', 0.0)),
+        'corner_angle':     float(settings.get('corner_angle', 30.0)),
+        'corner_dist':      float(settings.get('corner_dist', 3.0)),
+        'corner_small_r':   float(settings.get('corner_small_r', 0.0)),
     }
 
 
@@ -76,7 +97,9 @@ def _parse_bool(v) -> bool:
 
 
 def generate_gcode(dxf_entries: list, settings: dict) -> str:
+    global _FORCE_ARC_AS_LINES
     p = _common_settings(settings)
+    _FORCE_ARC_AS_LINES = p['force_arc_as_lines']
     fr             = p['fr']
     lead_in_length = p['lead_in_length']
     lead_out_length= p['lead_out_length']
@@ -156,19 +179,19 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
             lines.append('')
 
     # ホーム退避: ループ終了時点ではすでに pierce_z_height 分上昇済み。
-    # そこからさらに (home_z_clearance - pierce_z_height) 分だけ上昇して
-    # XY原点へ移動後、home_z_clearance 分下降する。
-    # ※一度下げてから上げる不要な二重移動（リミットスイッチ接触リスク）を回避。
-    if home_z_clearance > 0:
-        extra = home_z_clearance - (pierce_z_height if use_z else 0)
-        if extra > 0.001:
-            _z_up(lines, extra)
-        elif extra < -0.001:
-            _z_down(lines, -extra)
+    # home_z_clearance が0でも、この上昇分は必ず元の高さまで戻す
+    # （戻さないとジョブを実行するたびにZが上昇し続けてしまうバグになる）。
+    # home_z_clearance は「原点移動時にさらに余裕を持たせたい追加分」として扱う。
+    current_up = pierce_z_height if use_z else 0.0
+    target_up = max(home_z_clearance, current_up)
+    extra = target_up - current_up
+    if extra > 0.001:
+        _z_up(lines, extra)
     lines.append('G0 X0 Y0')
-    if home_z_clearance > 0:
-        _z_down(lines, home_z_clearance)
+    if target_up > 0.001:
+        _z_down(lines, target_up)
     lines += ['M30']
+    lines = _apply_corner_slowdown(lines, p)
     return '\n'.join(lines)
 
 
@@ -185,7 +208,9 @@ def generate_from_plan(plan: list, settings: dict) -> str:
         'leadin': 'inside' | 'outside',
     }
     """
+    global _FORCE_ARC_AS_LINES
     p = _common_settings(settings)
+    _FORCE_ARC_AS_LINES = p['force_arc_as_lines']
     fr             = p['fr']
     lead_in_length = p['lead_in_length']
     lead_out_length= p['lead_out_length']
@@ -209,8 +234,13 @@ def generate_from_plan(plan: list, settings: dict) -> str:
         _z_up(lines, pierce_z_height)   # 開始時に1回だけ移動高さへ上昇
         lines.append('')
 
-    prev_end = None   # 直前の切断終了位置（冷却インターバルの移動時間計算に使う）
+    cool_sec  = p['cool_total_sec']   # 切断間の最短間隔。0なら無効（手動発火モード）
+    first_fire = p['first_fire_sec']  # 初回発火の待ち。最初の穴だけ長めに待つ
+    prev_end = None   # 直前の切断終了位置（切断間隔の移動時間計算に使う）
     for i, item in enumerate(plan):
+        # 最初の穴は「エアが出て着火するまで」時間がかかるため、初回発火待ちと
+        # 通常ピアス待機の長い方を使う。2つ目以降は通常のピアス待機。
+        this_pierce = max(pierce_delay, first_fire) if i == 0 else pierce_delay
         entry    = item['entry']
         path     = item['path']
         is_inner = item['is_inner']
@@ -229,10 +259,11 @@ def generate_from_plan(plan: list, settings: dict) -> str:
             kd = _arc_kerf_delta(kerf_width, is_inner)
             lead_start = _calc_lead_start_arc_kerf(
                 path, kd, is_inner, lead_in_length, ox, oy)
-            prev_end = _write_arc_kerf_path(lines, path, fr, pierce_delay,
+            prev_end = _write_arc_kerf_path(lines, path, fr, this_pierce,
                                  lead_in_length, lead_out_length,
                                  is_inner, px, py, lead_start,
-                                 pierce_z_height, kd, cool_prev_end=prev_end)
+                                 pierce_z_height, kd,
+                                 cool_prev_end=prev_end, cool_sec=cool_sec)
         else:
             offset_pts = None
             if kerf_width > 0 and path.closed:
@@ -240,17 +271,17 @@ def generate_from_plan(plan: list, settings: dict) -> str:
             lead_start = _calc_lead_start_dir(
                 path, offset_pts, leadin, lead_in_length, ox, oy)
             if offset_pts and len(offset_pts) >= 2:
-                prev_end = _write_offset_path(lines, offset_pts, fr, pierce_delay,
+                prev_end = _write_offset_path(lines, offset_pts, fr, this_pierce,
                                    lead_in_length, lead_out_length,
                                    is_inner, px, py, lead_start,
                                    pierce_z_height, cut_z_height,
-                                   cool_prev_end=prev_end)
+                                   cool_prev_end=prev_end, cool_sec=cool_sec)
             else:
-                prev_end = _write_original_path(lines, path, fr, pierce_delay,
+                prev_end = _write_original_path(lines, path, fr, this_pierce,
                                      lead_in_length, lead_out_length,
                                      is_inner, px, py, lead_start,
                                      pierce_z_height, cut_z_height,
-                                     cool_prev_end=prev_end)
+                                     cool_prev_end=prev_end, cool_sec=cool_sec)
 
         lines.append('M5')
         if use_z:
@@ -259,17 +290,191 @@ def generate_from_plan(plan: list, settings: dict) -> str:
             lines.append(f'G4 P{post_cut_delay:.3f}')
         lines.append('')
 
-    if home_z_clearance > 0:
-        extra = home_z_clearance - (pierce_z_height if use_z else 0)
-        if extra > 0.001:
-            _z_up(lines, extra)
-        elif extra < -0.001:
-            _z_down(lines, -extra)
+    # home_z_clearance が0でも、pierce_z_height分の上昇は必ず戻す
+    # （戻さないと実行するたびにZが上昇し続けてしまうバグになるため）。
+    # home_z_clearance は「原点移動時にさらに余裕を持たせたい追加分」として扱う。
+    current_up = pierce_z_height if use_z else 0.0
+    target_up = max(home_z_clearance, current_up)
+    extra = target_up - current_up
+    if extra > 0.001:
+        _z_up(lines, extra)
     lines.append('G0 X0 Y0')
-    if home_z_clearance > 0:
-        _z_down(lines, home_z_clearance)
+    if target_up > 0.001:
+        _z_down(lines, target_up)
     lines += ['M30']
+    lines = _apply_corner_slowdown(lines, p)
     return '\n'.join(lines)
+
+
+# ======================================================================
+# コーナー減速（厚板用）
+# ======================================================================
+# 厚板はコーナーで速度が落ちないと、切り口のテーパーやドロス（かす）が出やすい。
+# 出来上がったGコードの切断区間（M3〜M5）だけを後から走査し、
+#   ① 向きが corner_angle 度以上変わる「角」の前後 corner_dist mm
+#   ② 半径が corner_small_r 以下の小さい円弧（小径の穴など）
+# の速度だけを corner_speed に落とす。直線の途中で速度が切り替わるよう、
+# 必要ならG1を分割する（円弧は分割せず、まるごと減速する）。
+
+_WORD_RE = re.compile(r'([XYIJF])(-?\d+(?:\.\d+)?)')
+
+
+def _parse_cut_move(line):
+    """G1/G2/G3 のXY移動行を解析して dict にする。該当しなければ None。"""
+    s = line.strip()
+    head = s.split(' ', 1)[0]
+    if head not in ('G1', 'G2', 'G3'):
+        return None
+    vals = {k: float(v) for k, v in _WORD_RE.findall(s)}
+    if 'X' not in vals or 'Y' not in vals:
+        return None
+    return {'text': line, 'type': head, 'v': vals}
+
+
+def _apply_corner_slowdown(lines, p):
+    speed = p.get('corner_speed', 0.0)
+    fr = p.get('fr', 0)
+    if speed <= 0 or speed >= fr:
+        return lines
+    angle_th = p.get('corner_angle', 30.0)
+    dist = max(p.get('corner_dist', 3.0), 0.0)
+    small_r = p.get('corner_small_r', 0.0)
+    slow_f = int(round(speed))
+
+    result = []
+    buf = None          # 切断中(M3〜M5)の行。None なら切断外
+    pos = (0.0, 0.0)    # 直前までのXY位置
+
+    for line in lines:
+        s = line.strip()
+        if buf is None:
+            result.append(line)
+            if s == TORCH_ON:
+                buf = []
+            else:
+                head = s.split(' ', 1)[0]
+                if head in ('G0', 'G1', 'G2', 'G3'):
+                    vals = {k: float(v) for k, v in _WORD_RE.findall(s)}
+                    if 'X' in vals and 'Y' in vals:
+                        pos = (vals['X'], vals['Y'])
+            continue
+        if s == 'M5':
+            moves, pos = _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f)
+            result.extend(moves)
+            result.append(line)
+            buf = None
+            continue
+        buf.append(line)
+    if buf is not None:            # M5 なしで終わった場合の保険
+        result.extend(buf)
+    return result
+
+
+def _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f):
+    """1回の切断区間(M3〜M5)の行を処理し、(出力行リスト, 終了位置)を返す。"""
+    items = []
+    cur = pos
+    for line in buf:
+        m = _parse_cut_move(line)
+        if m is None:
+            items.append(line)
+            continue
+        v = m['v']
+        m['p0'] = cur
+        m['p1'] = (v['X'], v['Y'])
+        m['f'] = int(v['F']) if 'F' in v else None
+        if m['type'] == 'G1':
+            m['len'] = math.hypot(m['p1'][0] - cur[0], m['p1'][1] - cur[1])
+        else:
+            cx, cy = cur[0] + v.get('I', 0.0), cur[1] + v.get('J', 0.0)
+            m['c'] = (cx, cy)
+            m['r'] = math.hypot(cur[0] - cx, cur[1] - cy)
+            a0 = math.atan2(cur[1] - cy, cur[0] - cx)
+            a1 = math.atan2(m['p1'][1] - cy, m['p1'][0] - cx)
+            sweep = (a1 - a0) % (2 * math.pi) if m['type'] == 'G3' \
+                else (a0 - a1) % (2 * math.pi)
+            if sweep < 1e-9:       # 始点=終点は1周
+                sweep = 2 * math.pi
+            m['len'] = m['r'] * sweep
+        m['zones'] = []
+        m['whole'] = False
+        cur = m['p1']
+        items.append(m)
+
+    moves = [it for it in items if isinstance(it, dict)]
+
+    def tangent(m, at_end):
+        if m['type'] == 'G1':
+            return (m['p1'][0] - m['p0'][0], m['p1'][1] - m['p0'][1])
+        pt = m['p1'] if at_end else m['p0']
+        rx, ry = pt[0] - m['c'][0], pt[1] - m['c'][1]
+        return (-ry, rx) if m['type'] == 'G3' else (ry, -rx)
+
+    def mark(m, at_end):
+        if m['len'] < 1e-9:
+            return
+        if m['type'] != 'G1':
+            if m['len'] <= 2 * dist:
+                m['whole'] = True
+        elif at_end:
+            m['zones'].append((max(0.0, m['len'] - dist), m['len']))
+        else:
+            m['zones'].append((0.0, min(m['len'], dist)))
+
+    for m in moves:
+        if m['type'] != 'G1' and small_r > 0 and m['r'] <= small_r:
+            m['whole'] = True
+
+    prev = None
+    for m in moves:
+        if m['len'] < 1e-9:
+            continue
+        if prev is not None:
+            t0, t1 = tangent(prev, True), tangent(m, False)
+            n0, n1 = math.hypot(*t0), math.hypot(*t1)
+            if n0 > 1e-9 and n1 > 1e-9:
+                cross = t0[0] * t1[1] - t0[1] * t1[0]
+                dot = t0[0] * t1[0] + t0[1] * t1[1]
+                if abs(math.degrees(math.atan2(cross, dot))) >= angle_th:
+                    mark(prev, True)
+                    mark(m, False)
+        prev = m
+
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            out.append(it)
+            continue
+        out.extend(_emit_slowed_move(it, slow_f))
+    return out, cur
+
+
+def _emit_slowed_move(m, slow_f):
+    """減速区間を反映した行（1行または分割した複数行）を返す。"""
+    if m['f'] is None:
+        return [m['text']]
+    if m['type'] != 'G1':
+        if m['whole']:
+            return [re.sub(r'F-?\d+(?:\.\d+)?', f'F{slow_f}', m['text'])]
+        return [m['text']]
+    L = m['len']
+    zones = [(0.0, L)] if m['whole'] else m['zones']
+    if not zones or L < 1e-9:
+        return [m['text']]
+    cuts = sorted({0.0, L, *[min(max(z, 0.0), L) for zn in zones for z in zn]})
+    (x0, y0), (x1, y1) = m['p0'], m['p1']
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        if b - a < 0.001:
+            continue
+        mid = (a + b) / 2
+        f = slow_f if any(z0 <= mid <= z1 for z0, z1 in zones) else m['f']
+        if b >= L - 1e-9:
+            ex, ey = x1, y1
+        else:
+            ex, ey = x0 + (x1 - x0) * b / L, y0 + (y1 - y0) * b / L
+        out.append(f'G1 X{ex:.3f} Y{ey:.3f} F{f}')
+    return out or [m['text']]
 
 
 def _calc_lead_start_dir(path, offset_pts, leadin, lead_len, ox, oy):
@@ -553,6 +758,12 @@ def _emit_arc_segment(lines, cur_pos, cx, cy, r, sa, ea, ccw, fr, px, py,
     if r <= 1e-9:
         return cur_pos
 
+    if _FORCE_ARC_AS_LINES:
+        # A軸をX軸に連動させている場合、G2/G3では追加軸(A)が始点→終点を
+        # 直線的にしか追従できずガントリーが歪むため、必ず直線近似にする
+        return _emit_arc_as_lines(lines, cur_x, cur_y, cx, cy, r, sa, ea, ccw,
+                                   fr, px, py, tol)
+
     ea_r = math.radians(ea)
     end_x = px(cx + r * math.cos(ea_r))
     end_y = py(cy + r * math.sin(ea_r))
@@ -617,7 +828,7 @@ def _emit_arc_as_lines(lines, cur_x, cur_y, cx, cy, r, sa, ea, ccw, fr,
 
 def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
                           is_inner, px, py, lead_start,
-                          pierce_z=0.0, kerf_delta=0.0, cool_prev_end=None):
+                          pierce_z=0.0, kerf_delta=0.0, cool_prev_end=None, cool_sec=0.0):
     """
     アークパス専用カーフ補正Gコード生成。
     半径を解析的に ±kerf/2 調整して G2/G3 コマンドを出力。
@@ -638,7 +849,7 @@ def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
 
     if lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, lead_start)   # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:
@@ -647,7 +858,7 @@ def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
     else:
         g0_target = (px(start_x), py(start_y))
         lines.append(f'G0 X{g0_target[0]:.3f} Y{g0_target[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, g0_target)    # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, g0_target, cool_sec)   # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:
@@ -711,13 +922,13 @@ def _z_down(lines, dz):
 
 def _write_offset_path(lines, offset_pts, fr, pierce,
                        lead_in, lead_out, is_inner, px, py, lead_start,
-                       pierce_z=0.0, cut_z=0.0, cool_prev_end=None):
+                       pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0):
     sx, sy = offset_pts[0]
     use_z = pierce_z > 0
 
     if lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, lead_start)   # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:
@@ -726,7 +937,7 @@ def _write_offset_path(lines, offset_pts, fr, pierce,
     else:
         g0_target = (px(sx), py(sy))
         lines.append(f'G0 X{g0_target[0]:.3f} Y{g0_target[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, g0_target)    # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, g0_target, cool_sec)   # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:
@@ -751,13 +962,13 @@ def _write_offset_path(lines, offset_pts, fr, pierce,
 
 def _write_original_path(lines, path, fr, pierce,
                          lead_in, lead_out, is_inner, px, py, lead_start,
-                         pierce_z=0.0, cut_z=0.0, cool_prev_end=None):
+                         pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0):
     start = path.segments[0].start
     use_z = pierce_z > 0
 
     if lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, lead_start)   # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:
@@ -766,7 +977,7 @@ def _write_original_path(lines, path, fr, pierce,
     else:
         g0_target = (px(start[0]), py(start[1]))
         lines.append(f'G0 X{g0_target[0]:.3f} Y{g0_target[1]:.3f}')
-        _emit_cool_dwell(lines, cool_prev_end, g0_target)    # 移動後に残り冷却待機
+        _emit_cool_dwell(lines, cool_prev_end, g0_target, cool_sec)   # 移動後に残り冷却待機
         lines.append(TORCH_ON)
         lines.append(f'G4 P{pierce:.3f}')
         if use_z:

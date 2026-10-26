@@ -16,7 +16,7 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 
 matplotlib.rcParams['font.family'] = ['Yu Gothic', 'MS Gothic', 'Meiryo', 'sans-serif']
 
-from dxf_reader import read_dxf
+from dxf_reader import read_dxf, Segment, arc_to_points
 from gcode_generator import generate_gcode, generate_from_plan
 from kerf_offset import compute_offset_points, compute_path_types
 import settings_manager
@@ -25,11 +25,14 @@ MACHINE_W = 1200
 MACHINE_H = 800
 COLORS = ['#2196F3', '#4CAF50', '#FF5722', '#9C27B0', '#FF9800']
 
+# アプリのバージョン。機能追加のたびにここを上げる（タイトルバーに表示される）
+APP_VERSION = 'v1.0'
+
 
 class PlasmaCamApp:
     def __init__(self, root):
         self.root = root
-        self.root.title('Plasma CAM - GRBL')
+        self.root.title(f'Plasma CAM {APP_VERSION} - GRBL')
         self.root.geometry('1500x900')
         self._layout_file = os.path.join(
             os.path.dirname(__file__), 'layouts.json')
@@ -45,9 +48,15 @@ class PlasmaCamApp:
         self.polling = False
         self.torch_x = 0.0
         self.torch_y = 0.0
+        self.torch_z = 0.0
+        self.height_map_points = []  # 不陸補正用の測定点 [(機械X, 機械Y, 機械Z), ...]
+        self.height_map_enabled = tk.BooleanVar(value=False)
         self.serial_lock = threading.Lock()
         self._tx_queue = queue.Queue()   # GUIスレッドはここに積むだけ
-        self.cut_from_current_pos = tk.BooleanVar(value=False)  # 現在位置を起点に切断
+        self._grbl_settings = {}         # 直近に読んだGRBL設定 {'0':'10', ...}
+        self._settings_capture = False   # True中は $N=値 行をログに出さず溜めるだけ
+        self.cut_from_current_pos = tk.BooleanVar(value=True)   # 現在位置を起点に切断（既定ON）
+        self.cut_origin_corner = tk.StringVar(value='右上')      # 起点にする図形の角
 
         # drag state
         self._drag_mode = None
@@ -488,8 +497,35 @@ class PlasmaCamApp:
                 art['label'].set_position((sx, sy))
                 changed_artists.append(art['label'])
 
+        # 起点マーク(★)と外枠もドラッグに追従させる
+        self._update_origin_artists()
+
         if changed_artists:
             self.canvas_widget.draw_idle()
+
+    def _update_origin_artists(self):
+        """起点マーク(★)と外枠を、今の配置に合わせて動かす（ドラッグ中の追従用）。
+        フル再描画(_draw_paths)せずに既存アーティストの座標だけ更新する。"""
+        arts = getattr(self, '_origin_artists', [])
+        if len(arts) != 3:
+            return
+        if not (self.cut_from_current_pos.get() and self.dxf_entries):
+            return
+        try:
+            margin = float(self.lead_in_length.get())
+        except (ValueError, AttributeError):
+            margin = 0.0
+        b = self._layout_bounds(margin)
+        origin = self._cut_origin_point()
+        if b is None or origin is None:
+            return
+        xmin, ymin, xmax, ymax = b
+        rect, star, txt = arts
+        rect.set_xdata([xmin, xmax, xmax, xmin, xmin])
+        rect.set_ydata([ymin, ymin, ymax, ymax, ymin])
+        star.set_xdata([origin[0]])
+        star.set_ydata([origin[1]])
+        txt.xy = (origin[0], origin[1])
 
     def highlight_path(self, entry, path_idx):
         """指定パスをハイライト表示してキャンバスを中央寄せ"""
@@ -648,6 +684,38 @@ class PlasmaCamApp:
             fontsize=8, verticalalignment='top',
             bbox=dict(boxstyle='round,pad=0.4', facecolor='white', alpha=0.85)
         )
+        # 「現在位置を起点」ON時: 外接矩形と基準点(★)をプレビュー表示する。
+        # 鉄板のどこに置けば収まるかを一目で確認できるようにする。
+        for a in getattr(self, '_origin_artists', []):
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._origin_artists = []
+        if self.cut_from_current_pos.get() and self.dxf_entries:
+            try:
+                margin = float(self.lead_in_length.get())
+            except (ValueError, AttributeError):
+                margin = 0.0
+            b = self._layout_bounds(margin)
+            origin = self._cut_origin_point()
+            if b is not None and origin is not None:
+                xmin, ymin, xmax, ymax = b
+                rect, = self.ax.plot(
+                    [xmin, xmax, xmax, xmin, xmin],
+                    [ymin, ymin, ymax, ymax, ymin],
+                    color='#00A000', linewidth=1.2, linestyle=':',
+                    zorder=1, alpha=0.85)
+                ox0, oy0 = origin
+                star, = self.ax.plot(
+                    ox0, oy0, marker='*', color='#00A000', markersize=18,
+                    markeredgecolor='black', markeredgewidth=0.6, zorder=6)
+                txt = self.ax.annotate(
+                    '起点', xy=(ox0, oy0), xytext=(6, 6),
+                    textcoords='offset points', fontsize=9, fontweight='bold',
+                    color='#00A000', zorder=6, annotation_clip=False)
+                self._origin_artists = [rect, star, txt]
+
         n_files = len(self.dxf_entries)
         self.ax.set_title(
             f'{n_files}ファイル  {path_global_idx}パス  |  '
@@ -685,15 +753,13 @@ class PlasmaCamApp:
         self.canvas_widget.draw_idle()
 
     def _update_torch_display(self, x, y, z=None):
-        self.pos_x_label.config(text=f'{x:9.3f} mm')
-        self.pos_y_label.config(text=f'{y:9.3f} mm')
-        if z is not None and hasattr(self, 'pos_z_label'):
-            self.pos_z_label.config(text=f'{z:9.3f} mm')
+        # 数値のパネル表示は廃止（キャンバス上のタイトルと十字マーカーで見える）
         self.torch_cross.set_data([x], [y])
         self.torch_dot.set_data([x], [y])
         z_str = f'  Z={z:.3f}' if z is not None else ''
+        # 表示ラベルのみX/Yを入れ替え（十字マーカーの位置・実際の送信座標は不変）
         self.ax.set_title(
-            f'トーチ位置: X={x:.3f}  Y={y:.3f}{z_str} mm  |  '
+            f'トーチ位置: X={y:.3f}  Y={x:.3f}{z_str} mm  |  '
             f'マシン: {MACHINE_W} × {MACHINE_H} mm'
         )
         self.canvas_widget.draw_idle()
@@ -701,8 +767,8 @@ class PlasmaCamApp:
     # ------------------------------------------------------------------ settings tab
     def _build_settings_tab(self, parent):
         def g(p, label, var, r, c):
-            ttk.Label(p, text=label, font=('', 8)).grid(row=r, column=c*2,   sticky='e', padx=(4,2), pady=1)
-            ttk.Entry(p, textvariable=var, width=7).grid(row=r, column=c*2+1, sticky='w', padx=(0,6), pady=1)
+            ttk.Label(p, text=label, font=('', 8)).grid(row=r, column=c*2,   sticky='e', padx=(3,1), pady=(0,1))
+            ttk.Entry(p, textvariable=var, width=6).grid(row=r, column=c*2+1, sticky='w', padx=(0,3), pady=(0,1))
 
         # ---- プラズマ設定 (2列グリッド) ----
         sf = ttk.LabelFrame(parent, text='プラズマ設定')
@@ -718,6 +784,8 @@ class PlasmaCamApp:
         self.pierce_z_height  = tk.StringVar(value=s.get('pierce_z_height',  '0.5'))
         self.cut_z_height     = tk.StringVar(value=s.get('cut_z_height',     '1.5'))
         self.home_z_clearance = tk.StringVar(value=s.get('home_z_clearance', '10.0'))
+        self.cool_total_sec_var = tk.StringVar(value=s.get('cool_total_sec', '3.0'))
+        self.first_fire_sec     = tk.StringVar(value=s.get('first_fire_sec', '3.5'))
 
         g(sf, 'カット速度(mm/min)',  self.feed_rate,       0, 0)
         g(sf, 'カーフ幅(mm)',        self.kerf_width,      0, 1)
@@ -725,39 +793,63 @@ class PlasmaCamApp:
         g(sf, 'リードアウト(mm)',    self.lead_out_length, 1, 1)
         g(sf, 'ピアス待機(秒)',      self.pierce_delay,    2, 0)
         g(sf, '切断後待機(秒)',      self.post_cut_delay,  2, 1)
-        g(sf, 'ピアス時Z上昇量(mm)', self.pierce_z_height,  3, 0)
+        g(sf, 'ピアスZ上昇(mm)',     self.pierce_z_height,  3, 0)
         g(sf, 'ホーム退避Z(mm)',    self.home_z_clearance, 3, 1)
+        g(sf, '次発火間隔(秒)',      self.cool_total_sec_var, 4, 0)
+        g(sf, '初回発火待ち(秒)',    self.first_fire_sec,     4, 1)
 
         li_f = ttk.Frame(sf)
-        li_f.grid(row=4, column=0, columnspan=4, sticky='w', padx=6, pady=(1, 1))
+        li_f.grid(row=5, column=0, columnspan=4, sticky='w', padx=6, pady=1)
         self.lead_in_type = tk.StringVar(value=s.get('lead_in_type', 'line'))
-        ttk.Label(li_f, text='リードイン種類:', font=('',8)).pack(side=tk.LEFT)
+        ttk.Label(li_f, text='リードイン:', font=('',8)).pack(side=tk.LEFT)
         ttk.Radiobutton(li_f, text='直線', variable=self.lead_in_type, value='line').pack(side=tk.LEFT)
         ttk.Radiobutton(li_f, text='円弧', variable=self.lead_in_type, value='arc').pack(side=tk.LEFT)
-        ttk.Separator(li_f, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        # ステンシル: 板が製品で全輪郭が「板の穴」→ 穴/外形判定を反転し
-        # リードインを常に捨て材側（文字の内側）から入れる
-        self.stencil_mode = tk.BooleanVar(
-            value=str(s.get('stencil_mode', 'False')).strip().lower()
-                  in ('1', 'true', 'on', 'yes'))
-        ttk.Checkbutton(li_f, text='ステンシル（全て板の穴）',
-                        variable=self.stencil_mode,
-                        command=self._stencil_toggled).pack(side=tk.LEFT)
 
-        # Z軸説明ラベル
+        # ステンシル: 板が製品で全輪郭が「板の穴」→ 穴/外形判定を反転し
+        # リードインを常に捨て材側（文字の内側）から入れる。
+        # 起動時は必ずOFF。前回ステンシルを切っても保存値を引き継がず、
+        # 普通の部品を誤ってステンシルモードで切る事故を防ぐ。
+        self.stencil_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(li_f, text='ステンシル(板の穴)',
+                        variable=self.stencil_mode,
+                        command=self._stencil_toggled).pack(side=tk.LEFT, padx=(8, 0))
+
+        # 説明ラベル（Z挙動＋発火タイミング）
+        # wraplength: 長文でフレームの横幅が広がらないよう折り返す
         z_note = ttk.Label(sf,
-            text='※ ピアス時に現在位置から上昇→待機→元の切断高さに戻る（0で無効）',
-            font=('', 7), foreground='#777')
-        z_note.grid(row=5, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
+            text='※ ピアス時: 上昇→待機→切断高さへ戻る（0で無効）',
+            font=('', 7), foreground='#777', wraplength=250, justify=tk.LEFT)
+        z_note.grid(row=7, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 0))
+        t_note = ttk.Label(sf,
+            text='※ 次発火間隔=次の発火までの最短秒 / 初回発火待ち=初回着火の待ち',
+            font=('', 7), foreground='#777', wraplength=260, justify=tk.LEFT)
+        t_note.grid(row=8, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
 
         # 設定保存ボタン
         save_row = ttk.Frame(sf)
-        save_row.grid(row=6, column=0, columnspan=4, sticky='ew', padx=4, pady=(1, 2))
+        save_row.grid(row=9, column=0, columnspan=4, sticky='ew', padx=4, pady=(0, 1))
         ttk.Button(save_row, text='💾 設定を保存',
                    command=self._save_settings_now).pack(fill=tk.X)
 
-        # ---- 板厚 → カット速度 ----
-        tf = ttk.LabelFrame(parent, text='板厚 → カット速度')
+        # ---- コーナー減速（厚板用） ----
+        cnf = ttk.LabelFrame(parent, text='コーナー減速（厚板用）')
+        cnf.pack(fill=tk.X, padx=5, pady=(0, 1))
+        self.corner_speed   = tk.StringVar(value=s.get('corner_speed',   '0'))
+        self.corner_angle   = tk.StringVar(value=s.get('corner_angle',   '30'))
+        self.corner_dist    = tk.StringVar(value=s.get('corner_dist',    '3'))
+        self.corner_small_r = tk.StringVar(value=s.get('corner_small_r', '0'))
+        g(cnf, 'コーナー速度(mm/min)', self.corner_speed,   0, 0)
+        g(cnf, '減速する角度(°)',      self.corner_angle,   0, 1)
+        g(cnf, '減速距離(mm)',         self.corner_dist,    1, 0)
+        g(cnf, '小円弧の半径≦(mm)',    self.corner_small_r, 1, 1)
+        ttk.Label(cnf, text='※ コーナー速度0で無効。角の前後の減速距離だけ遅くなる。'
+                            '小円弧半径は0で無効（小さい穴もまるごと減速）',
+                  font=('', 7), foreground='#777',
+                  wraplength=260, justify=tk.LEFT).grid(
+                      row=2, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
+
+        # ---- 板厚 → カット速度・ピアス待機 ----
+        tf = ttk.LabelFrame(parent, text='板厚 → カット速度・ピアス待機')
         tf.pack(fill=tk.X, padx=5, pady=(0, 1))
         t_row = ttk.Frame(tf)
         t_row.pack(fill=tk.X, padx=4, pady=(2, 0))
@@ -772,8 +864,10 @@ class PlasmaCamApp:
                    command=self._register_thickness).pack(side=tk.LEFT, padx=1)
         ttk.Button(t_row, text='削除', width=4,
                    command=self._delete_thickness).pack(side=tk.LEFT, padx=1)
-        ttk.Label(tf, text='※ 板厚を選ぶとカット速度に反映。新しい板厚は「板厚とカット速度を入力→登録」',
-                  font=('', 7), foreground='#777').pack(anchor='w', padx=6, pady=(0, 2))
+        ttk.Label(tf, text='※ 板厚を選ぶと速度・ピアス待機に反映。新規は板厚を入力し、'
+                           '上の「カット速度」「ピアス待機」を設定してから「登録」',
+                  font=('', 7), foreground='#777',
+                  wraplength=260, justify=tk.LEFT).pack(anchor='w', padx=6, pady=(0, 1))
         self._refresh_thickness_list()
 
         # 後方互換用（他の箇所から参照されるため）
@@ -788,8 +882,8 @@ class PlasmaCamApp:
         ff.pack(fill=tk.X, padx=5, pady=(0, 1))
 
         list_frame = ttk.Frame(ff)
-        list_frame.pack(fill=tk.X, padx=5, pady=(2, 0))
-        self.file_listbox = tk.Listbox(list_frame, height=3, selectmode=tk.SINGLE, font=('', 9))
+        list_frame.pack(fill=tk.X, padx=5, pady=(1, 0))
+        self.file_listbox = tk.Listbox(list_frame, height=2, selectmode=tk.SINGLE, font=('', 9))
         sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.file_listbox.yview)
         self.file_listbox.config(yscrollcommand=sb.set)
         self.file_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -797,18 +891,18 @@ class PlasmaCamApp:
         self.file_listbox.bind('<<ListboxSelect>>', self._on_file_select)
 
         btn_row = ttk.Frame(ff)
-        btn_row.pack(fill=tk.X, padx=5, pady=2)
+        btn_row.pack(fill=tk.X, padx=5, pady=1)
         ttk.Button(btn_row, text='DXF追加', command=self.open_dxf).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         ttk.Button(btn_row, text='削除',    command=self._delete_selected_file).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
         self.info_label = ttk.Label(ff, text='未選択', font=('', 8))
-        self.info_label.pack(padx=5, pady=(0,2))
+        self.info_label.pack(padx=5, pady=(0,1))
 
         # ---- 拡大縮小 ----
         sf = ttk.LabelFrame(parent, text='拡大縮小（選択ファイル・元サイズ比）')
         sf.pack(fill=tk.X, padx=5, pady=(0, 1))
         srow = ttk.Frame(sf)
-        srow.pack(fill=tk.X, padx=4, pady=2)
+        srow.pack(fill=tk.X, padx=4, pady=1)
         ttk.Label(srow, text='倍率:').pack(side=tk.LEFT)
         self.scale_var = tk.StringVar(value='1.00')
         ttk.Entry(srow, textvariable=self.scale_var, width=7).pack(side=tk.LEFT, padx=3)
@@ -818,6 +912,18 @@ class PlasmaCamApp:
                    command=lambda: self._scale_step(-0.05)).pack(side=tk.LEFT, padx=1)
         ttk.Button(srow, text='＋5%', width=6,
                    command=lambda: self._scale_step(0.05)).pack(side=tk.LEFT, padx=1)
+
+        # 縦横どちらに倍率をかけるか（既定は両方＝今まで通りの一様拡大縮小）。
+        # 横のみ/縦のみを選ぶと、上の「倍率」欄・±5%ボタンがそちらの軸だけに効く。
+        axis_row = ttk.Frame(sf)
+        axis_row.pack(fill=tk.X, padx=4, pady=(0, 1))
+        ttk.Label(axis_row, text='適用軸:', font=('', 8)).pack(side=tk.LEFT)
+        self.scale_axis_mode = tk.StringVar(value='両方')
+        axis_cb = ttk.Combobox(axis_row, textvariable=self.scale_axis_mode,
+                                values=['両方', '横のみ(X)', '縦のみ(Y)'],
+                                width=10, state='readonly')
+        axis_cb.pack(side=tk.LEFT, padx=3)
+        axis_cb.bind('<<ComboboxSelected>>', lambda e: self._on_file_select())
 
         btn_row_gc = ttk.Frame(parent)
         btn_row_gc.pack(fill=tk.X, padx=5, pady=1)
@@ -858,7 +964,7 @@ class PlasmaCamApp:
         cf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         row1 = ttk.Frame(cf)
-        row1.pack(fill=tk.X, padx=5, pady=(2,0))
+        row1.pack(fill=tk.X, padx=5, pady=(1,0))
         ttk.Label(row1, text='COM:').pack(side=tk.LEFT)
         self.port_var = tk.StringVar()
         self.port_cb = ttk.Combobox(row1, textvariable=self.port_var, width=8)
@@ -869,14 +975,14 @@ class PlasmaCamApp:
         ttk.Button(row1, text='更新', command=self._refresh_ports, width=4).pack(side=tk.LEFT)
 
         row2 = ttk.Frame(cf)
-        row2.pack(fill=tk.X, padx=5, pady=(1,2))
+        row2.pack(fill=tk.X, padx=5, pady=(0,1))
         self.connect_btn = ttk.Button(row2, text='接続', command=self._toggle_connect)
         self.connect_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
         self.offline_btn = ttk.Button(row2, text='オフライン', command=self._toggle_offline)
         self.offline_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
 
         self.conn_status = ttk.Label(cf, text='未接続', foreground='gray', font=('',8))
-        self.conn_status.pack(padx=5, pady=(0,2))
+        self.conn_status.pack(padx=5, pady=(0,1))
 
         self._refresh_ports()
 
@@ -893,9 +999,26 @@ class PlasmaCamApp:
 
     def _apply_thickness(self, event=None):
         t = self._thickness_var.get().strip()
-        if t in self._thickness_speeds:
-            self.feed_rate.set(self._thickness_speeds[t])
-            self._log(f'📏 板厚 {t}mm → カット速度 {self._thickness_speeds[t]} mm/min', 'info')
+        if t not in self._thickness_speeds:
+            return
+        val = self._thickness_speeds[t]
+        if isinstance(val, dict):
+            speed = val.get('speed', '')
+            pierce = val.get('pierce_delay')
+        else:
+            speed = val   # 旧形式（速度のみの文字列）との互換
+            pierce = None
+        corner = val.get('corner_speed') if isinstance(val, dict) else None
+        if speed:
+            self.feed_rate.set(speed)
+        msg = f'📏 板厚 {t}mm → カット速度 {speed} mm/min'
+        if pierce is not None:
+            self.pierce_delay.set(pierce)
+            msg += f'・ピアス待機 {pierce}秒'
+        if corner is not None:
+            self.corner_speed.set(corner)
+            msg += f'・コーナー速度 {corner} mm/min'
+        self._log(msg, 'info')
 
     def _register_thickness(self):
         t = self._thickness_var.get().strip()
@@ -910,10 +1033,25 @@ class PlasmaCamApp:
         except ValueError:
             messagebox.showwarning('警告', 'カット速度が数値ではありません')
             return
-        self._thickness_speeds[key] = speed
+        pierce = self.pierce_delay.get().strip()
+        try:
+            float(pierce)
+        except ValueError:
+            messagebox.showwarning('警告', 'ピアス待機時間が数値ではありません')
+            return
+        corner = self.corner_speed.get().strip()
+        try:
+            float(corner)
+        except ValueError:
+            messagebox.showwarning('警告', 'コーナー速度が数値ではありません')
+            return
+        self._thickness_speeds[key] = {'speed': speed, 'pierce_delay': pierce,
+                                       'corner_speed': corner}
         self._save_settings_quiet()
         self._refresh_thickness_list(select=key)
-        self._log(f'💾 板厚 {key}mm = カット速度 {speed} mm/min を登録しました', 'info')
+        self._log(f'💾 板厚 {key}mm = カット速度 {speed} mm/min・'
+                  f'ピアス待機 {pierce}秒・コーナー速度 {corner} mm/min '
+                  f'を登録しました', 'info')
 
     def _delete_thickness(self):
         t = self._thickness_var.get().strip()
@@ -936,32 +1074,11 @@ class PlasmaCamApp:
 
     # ------------------------------------------------------------------ control tab
     def _build_control_tab(self, parent):
-        pf = ttk.LabelFrame(parent, text='現在のトーチ位置')
-        pf.pack(fill=tk.X, padx=5, pady=(2, 2))
-
-        grid = ttk.Frame(pf)
-        grid.pack(padx=10, pady=2)
-        font_label = ('', 10, 'bold')
-        font_value = ('Courier', 11, 'bold')
-
-        ttk.Label(grid, text='X :', font=font_label).grid(row=0, column=0, sticky=tk.E, padx=4)
-        self.pos_x_label = ttk.Label(grid, text='    0.000 mm',
-                                     font=font_value, foreground='#1565C0')
-        self.pos_x_label.grid(row=0, column=1, sticky=tk.W)
-
-        ttk.Label(grid, text='Y :', font=font_label).grid(row=1, column=0, sticky=tk.E, padx=4)
-        self.pos_y_label = ttk.Label(grid, text='    0.000 mm',
-                                     font=font_value, foreground='#1565C0')
-        self.pos_y_label.grid(row=1, column=1, sticky=tk.W)
-
-        ttk.Label(grid, text='Z :', font=font_label).grid(row=2, column=0, sticky=tk.E, padx=4)
-        self.pos_z_label = ttk.Label(grid, text='    0.000 mm',
-                                     font=font_value, foreground='#00897B')
-        self.pos_z_label.grid(row=2, column=1, sticky=tk.W)
-
-        self.grbl_state_label = ttk.Label(grid, text='状態: --',
+        # 旧「現在のトーチ位置」パネルは廃止（座標はキャンバス上のタイトルと
+        # 十字マーカーで常時見えるため）。GRBLの状態表示だけ1行残す
+        self.grbl_state_label = ttk.Label(parent, text='状態: --',
                                           font=('', 9), foreground='gray')
-        self.grbl_state_label.grid(row=3, column=0, columnspan=2, pady=(2, 0))
+        self.grbl_state_label.pack(pady=(2, 0))
 
         step_f = ttk.LabelFrame(parent, text='移動量 (mm)')
         step_f.pack(fill=tk.X, padx=5, pady=(0, 2))
@@ -970,11 +1087,20 @@ class PlasmaCamApp:
         step_row.pack(pady=1, fill=tk.X, padx=6)
         ttk.Label(step_row, text='XY:').pack(side=tk.LEFT)
         self.jog_step = tk.StringVar(value='10')
-        ttk.Entry(step_row, textvariable=self.jog_step, width=6).pack(side=tk.LEFT, padx=3)
-        ttk.Button(step_row, text='-10', width=4,
-                   command=lambda: self._change_step(-10)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(step_row, text='+10', width=4,
-                   command=lambda: self._change_step(10)).pack(side=tk.LEFT, padx=1)
+        ttk.Entry(step_row, textvariable=self.jog_step, width=5).pack(side=tk.LEFT, padx=2)
+        # 増減ボタンは小フォントの2段組（上段=＋、下段=−）にして
+        # 横幅を従来の2ボタン時代から増やさない
+        ttk.Style().configure('Step.TButton', font=('', 8), padding=(2, 0))
+        xy_btns = ttk.Frame(step_row)
+        xy_btns.pack(side=tk.LEFT)
+        for c, mag in enumerate((1, 5, 10)):
+            ttk.Button(xy_btns, text=f'+{mag}', width=3, style='Step.TButton',
+                       command=lambda m=mag: self._change_step(m)).grid(
+                row=0, column=c, padx=1)
+            ttk.Button(xy_btns, text=f'-{mag}', width=3, style='Step.TButton',
+                       command=lambda m=mag: self._change_step(-m)).grid(
+                row=1, column=c, padx=1)
+
 
         # Z軸専用移動距離
         z_step_row = ttk.Frame(step_f)
@@ -982,48 +1108,70 @@ class PlasmaCamApp:
         ttk.Label(z_step_row, text='Z :', foreground='#00897B',
                   font=('', 9, 'bold')).pack(side=tk.LEFT)
         self.jog_step_z = tk.StringVar(value='0.5')
-        ttk.Entry(z_step_row, textvariable=self.jog_step_z, width=6).pack(side=tk.LEFT, padx=3)
-        ttk.Button(z_step_row, text='-1',  width=4,
-                   command=lambda: self._change_step_z(-1)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(z_step_row, text='+1',  width=4,
-                   command=lambda: self._change_step_z(1)).pack(side=tk.LEFT, padx=1)
-        ttk.Button(z_step_row, text='+10', width=4,
-                   command=lambda: self._change_step_z(10)).pack(side=tk.LEFT, padx=1)
+        ttk.Entry(z_step_row, textvariable=self.jog_step_z, width=5).pack(side=tk.LEFT, padx=2)
+        # XY行と同じ2段組の増減ボタン（±1 / ±5 / ±10）
+        z_btns = ttk.Frame(z_step_row)
+        z_btns.pack(side=tk.LEFT)
+        for c, mag in enumerate((1, 5, 10)):
+            ttk.Button(z_btns, text=f'+{mag}', width=3, style='Step.TButton',
+                       command=lambda m=mag: self._change_step_z(m)).grid(
+                row=0, column=c, padx=1)
+            ttk.Button(z_btns, text=f'-{mag}', width=3, style='Step.TButton',
+                       command=lambda m=mag: self._change_step_z(-m)).grid(
+                row=1, column=c, padx=1)
 
+        # 大移動の距離と速度は1行にまとめて縦を節約
         speed_row = ttk.Frame(step_f)
         speed_row.pack(fill=tk.X, padx=6, pady=(0, 2))
-        ttk.Label(speed_row, text='速度 (mm/min):').pack(side=tk.LEFT)
+        ttk.Label(speed_row, text='XY(大):').pack(side=tk.LEFT)
+        self.jog_step_big = tk.StringVar(value='50')
+        ttk.Entry(speed_row, textvariable=self.jog_step_big, width=5).pack(side=tk.LEFT, padx=(2, 8))
+        ttk.Label(speed_row, text='速度:').pack(side=tk.LEFT)
         self.jog_speed = tk.StringVar(value='3000')
-        ttk.Entry(speed_row, textvariable=self.jog_speed, width=8).pack(side=tk.LEFT, padx=4)
+        ttk.Entry(speed_row, textvariable=self.jog_speed, width=6).pack(side=tk.LEFT, padx=2)
 
         jf = ttk.LabelFrame(parent, text='ジョグ（手動移動）')
         jf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         btn_grid = ttk.Frame(jf)
-        btn_grid.pack(pady=2)
+        btn_grid.pack(pady=1)
         W = 5
 
-        # XY ジョグ
+        # XY ジョグ（内側=小移動、外側=大移動の2重構成。斜めは大移動のみ。
+        # ボタンは1行表記にして縦の高さを抑える）
+        ttk.Button(btn_grid, text='Y+大', width=W,
+                   command=lambda: self._jog(0, 1, 0, big=True)).grid(row=0, column=2, padx=3, pady=1)
+        ttk.Button(btn_grid, text='↖大', width=W,
+                   command=lambda: self._jog(-1, 1, 0, big=True)).grid(row=1, column=1, padx=3, pady=1)
         ttk.Button(btn_grid, text='Y+', width=W,
-                   command=lambda: self._jog(0, 1, 0)).grid(row=0, column=1, padx=3, pady=1)
+                   command=lambda: self._jog(0, 1, 0)).grid(row=1, column=2, padx=3, pady=1)
+        ttk.Button(btn_grid, text='↗大', width=W,
+                   command=lambda: self._jog(1, 1, 0, big=True)).grid(row=1, column=3, padx=3, pady=1)
+        ttk.Button(btn_grid, text='X-大', width=W,
+                   command=lambda: self._jog(-1, 0, 0, big=True)).grid(row=2, column=0, padx=3, pady=1)
         ttk.Button(btn_grid, text='X-', width=W,
-                   command=lambda: self._jog(-1, 0, 0)).grid(row=1, column=0, padx=3, pady=1)
-        ttk.Button(btn_grid, text='⌂\n原点へ', width=W,
-                   command=self._goto_origin).grid(row=1, column=1, padx=3, pady=1)
+                   command=lambda: self._jog(-1, 0, 0)).grid(row=2, column=1, padx=3, pady=1)
+        ttk.Button(btn_grid, text='⌂原点', width=W,
+                   command=self._goto_origin).grid(row=2, column=2, padx=3, pady=1)
         ttk.Button(btn_grid, text='X+', width=W,
-                   command=lambda: self._jog(1, 0, 0)).grid(row=1, column=2, padx=3, pady=1)
+                   command=lambda: self._jog(1, 0, 0)).grid(row=2, column=3, padx=3, pady=1)
+        ttk.Button(btn_grid, text='X+大', width=W,
+                   command=lambda: self._jog(1, 0, 0, big=True)).grid(row=2, column=4, padx=3, pady=1)
+        ttk.Button(btn_grid, text='↙大', width=W,
+                   command=lambda: self._jog(-1, -1, 0, big=True)).grid(row=3, column=1, padx=3, pady=1)
         ttk.Button(btn_grid, text='Y-', width=W,
-                   command=lambda: self._jog(0, -1, 0)).grid(row=2, column=1, padx=3, pady=1)
+                   command=lambda: self._jog(0, -1, 0)).grid(row=3, column=2, padx=3, pady=1)
+        ttk.Button(btn_grid, text='↘大', width=W,
+                   command=lambda: self._jog(1, -1, 0, big=True)).grid(row=3, column=3, padx=3, pady=1)
+        ttk.Button(btn_grid, text='Y-大', width=W,
+                   command=lambda: self._jog(0, -1, 0, big=True)).grid(row=4, column=2, padx=3, pady=1)
 
-        # Z軸ジョグ（右側・独自移動距離使用）
-        ttk.Separator(btn_grid, orient=tk.VERTICAL).grid(
-            row=0, column=3, rowspan=3, sticky='ns', padx=6)
-        ttk.Label(btn_grid, text='Z', font=('', 9, 'bold'),
-                  foreground='#00897B').grid(row=0, column=4, padx=2)
-        ttk.Button(btn_grid, text='Z+', width=W,
-                   command=lambda: self._jog(0, 0, 1)).grid(row=1, column=4, padx=3, pady=1)
+        # Z軸ジョグはパッド最下段の両端に配置（Y-大の左右、押し間違い
+        # 防止のため間隔を広く空ける）
         ttk.Button(btn_grid, text='Z-', width=W,
-                   command=lambda: self._jog(0, 0, -1)).grid(row=2, column=4, padx=3, pady=1)
+                   command=lambda: self._jog(0, 0, -1)).grid(row=4, column=0, padx=3, pady=1)
+        ttk.Button(btn_grid, text='Z+', width=W,
+                   command=lambda: self._jog(0, 0, 1)).grid(row=4, column=4, padx=3, pady=1)
 
         mf = ttk.LabelFrame(parent, text='マシン制御')
         mf.pack(fill=tk.X, padx=5, pady=(0, 2))
@@ -1036,6 +1184,33 @@ class PlasmaCamApp:
                    command=self._home).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2, 0))
         ttk.Button(mf, text='ここを原点にする  (G92 X0 Y0)',
                    command=self._set_origin).pack(fill=tk.X, padx=5, pady=1)
+
+        # GRBL設定の保護（ノイズ等で $$ が化けたとき用）
+        grbl_row = ttk.Frame(mf)
+        grbl_row.pack(fill=tk.X, padx=5, pady=1)
+        ttk.Button(grbl_row, text='⬇ GRBL設定を保存',
+                   command=self._grbl_backup).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 1))
+        ttk.Button(grbl_row, text='🔍 設定チェック/復元',
+                   command=self._grbl_check_restore).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(1, 0))
+
+        # X/Y軸入れ替え: 配線でX軸用ドライバーとY軸用ドライバーが逆に
+        # 挿さっている機体向けの応急処置。送信するGコードのX⇔Y・I⇔J・G2⇔G3を
+        # 入れ替え、受信するMPos/WPosのX/Yも入れ替えて表示する（結線を
+        # やり直さなくても、ソフト側だけで正しい向きに動くようにする）。
+        self.swap_xy_axes = tk.BooleanVar(
+            value=self._saved_settings.get('swap_xy_axes', 'False') == 'True')
+        ttk.Checkbutton(mf, text='X/Y軸を入れ替えて送信（配線が交差している機体用）',
+                        variable=self.swap_xy_axes).pack(fill=tk.X, padx=5, pady=(0, 1))
+
+        # A軸をX軸に連動: 基板にX2専用の挿し口が無く、X/Y/Z/Aが1本ずつしか
+        # 無い機体で、ガントリー（2本モーターで同期させる軸）がX軸側だったため、
+        # 2本目のモーターをA軸ドライバーに挿している場合用。
+        # A軸は基板上ではXと無関係な独立軸のため、Xを動かすたびに同じ量だけ
+        # A軸も動かす命令を自動的に追加し、2本のモーターを同期させる。
+        self.sync_a_to_x = tk.BooleanVar(
+            value=self._saved_settings.get('sync_a_to_x', 'False') == 'True')
+        ttk.Checkbutton(mf, text='A軸をX軸に連動させる（デュアルX軸・A軸に2本目のモーター使用時）',
+                        variable=self.sync_a_to_x).pack(fill=tk.X, padx=5, pady=(0, 1))
 
         btn_row = ttk.Frame(mf)
         btn_row.pack(fill=tk.X, padx=5, pady=1)
@@ -1059,12 +1234,25 @@ class PlasmaCamApp:
         sf2.pack(fill=tk.X, padx=5, pady=(0, 2))
 
         ttk.Checkbutton(
-            sf2, text='現在のトーチ位置を起点に切断する (送信前にG92 X0 Y0)',
-            variable=self.cut_from_current_pos
+            sf2, text='現在のトーチ位置を起点に切断',
+            variable=self.cut_from_current_pos,
+            command=self._draw_paths       # 起点マーク表示を即更新
         ).pack(fill=tk.X, padx=5, pady=(1, 0))
+        # 「基準の角」はチェックの下の行に置く（チェック行の幅を広げないため）
+        cf = ttk.Frame(sf2)
+        cf.pack(fill=tk.X, padx=5, pady=(0, 0))
+        ttk.Label(cf, text='　　基準の角:').pack(side=tk.LEFT)
+        corner_cb = ttk.Combobox(
+            cf, textvariable=self.cut_origin_corner,
+            values=['左下', '右下', '左上', '右上'],
+            width=4, state='readonly')
+        corner_cb.pack(side=tk.LEFT, padx=(1, 0))
+        corner_cb.bind('<<ComboboxSelected>>', lambda e: self._draw_paths())
 
         ttk.Button(sf2, text='⬜ フレーム試走（トーチOFF）',
                    command=self._frame_test_run).pack(fill=tk.X, padx=5, pady=(2, 1))
+        ttk.Button(sf2, text='📏 高さマップ（不陸補正）',
+                   command=self.show_height_map_window).pack(fill=tk.X, padx=5, pady=(0, 1))
 
         self.send_btn = ttk.Button(sf2, text='Gコードを機械に送信',
                                    command=self._send_gcode, state=tk.DISABLED)
@@ -1102,10 +1290,18 @@ class PlasmaCamApp:
         )
 
     # ------------------------------------------------------------------ scale (拡大縮小)
+    _AXIS_MODE_MAP = {'両方': 'both', '横のみ(X)': 'x', '縦のみ(Y)': 'y'}
+
+    def _current_scale_axis(self):
+        return self._AXIS_MODE_MAP.get(self.scale_axis_mode.get(), 'both')
+
     def _on_file_select(self, event=None):
         idx = self._selected_entry_idx()
         if idx is not None and idx < len(self.dxf_entries):
-            self.scale_var.set(f"{self.dxf_entries[idx].get('scale', 1.0):.2f}")
+            entry = self.dxf_entries[idx]
+            axis = self._current_scale_axis()
+            shown = entry.get('scale_y', 1.0) if axis == 'y' else entry.get('scale_x', 1.0)
+            self.scale_var.set(f'{shown:.2f}')
 
     def _scale_step(self, delta):
         idx = self._selected_entry_idx()
@@ -1113,8 +1309,10 @@ class PlasmaCamApp:
             messagebox.showwarning('警告', 'ファイルを選択してください')
             return
         entry = self.dxf_entries[idx]
-        target = round(entry.get('scale', 1.0) + delta, 4)
-        self._set_entry_scale(entry, target)
+        axis = self._current_scale_axis()
+        cur = entry.get('scale_y', 1.0) if axis == 'y' else entry.get('scale_x', 1.0)
+        target = round(cur + delta, 4)
+        self._set_entry_scale(entry, target, axis)
 
     def _apply_scale_input(self):
         idx = self._selected_entry_idx()
@@ -1126,27 +1324,41 @@ class PlasmaCamApp:
         except ValueError:
             messagebox.showwarning('警告', '倍率は数値で入力してください（例: 1.5）')
             return
-        self._set_entry_scale(self.dxf_entries[idx], target)
+        self._set_entry_scale(self.dxf_entries[idx], target, self._current_scale_axis())
 
-    def _set_entry_scale(self, entry, target):
-        """entryを元サイズ×target倍にする（図形の中心位置は動かさない）"""
+    def _set_entry_scale(self, entry, target, axis='both'):
+        """entryを元サイズ×target倍にする（図形の中心位置は動かさない）。
+        axis: 'both'=縦横とも同倍率、'x'=横のみ、'y'=縦のみ"""
         if not (0.01 <= target <= 100):
             messagebox.showwarning('警告', '倍率は 0.01〜100 の範囲で指定してください')
-            self.scale_var.set(f"{entry.get('scale', 1.0):.2f}")
+            cur = entry.get('scale_y', 1.0) if axis == 'y' else entry.get('scale_x', 1.0)
+            self.scale_var.set(f'{cur:.2f}')
             return
-        cur = entry.get('scale', 1.0)
-        factor = target / cur
-        if abs(factor - 1.0) > 1e-9:
-            self._scale_entry_geometry(entry, factor)
-            entry['scale'] = target
+        cur_x = entry.get('scale_x', 1.0)
+        cur_y = entry.get('scale_y', 1.0)
+        if axis == 'x':
+            factor_x, factor_y = target / cur_x, 1.0
+            new_x, new_y = target, cur_y
+        elif axis == 'y':
+            factor_x, factor_y = 1.0, target / cur_y
+            new_x, new_y = cur_x, target
+        else:
+            factor_x, factor_y = target / cur_x, target / cur_y
+            new_x, new_y = target, target
+        if abs(factor_x - 1.0) > 1e-9 or abs(factor_y - 1.0) > 1e-9:
+            self._scale_entry_geometry(entry, factor_x, factor_y)
+            entry['scale_x'], entry['scale_y'] = new_x, new_y
             self._cam_plan = None  # 座標が変わるのでCAM計画を再計算させる
             self._draw_paths()
-            self._log(f"🔍 {entry['name']} を {target:.2f}倍に変更", 'info')
+            self._log(f"🔍 {entry['name']} を 横{new_x:.2f}倍・縦{new_y:.2f}倍に変更", 'info')
         self.scale_var.set(f'{target:.2f}')
 
     @staticmethod
-    def _scale_entry_geometry(entry, factor):
-        """図形座標をbbox中心固定でfactor倍に変換する（円弧は中心と半径のみ）"""
+    def _scale_entry_geometry(entry, factor_x, factor_y):
+        """図形座標をbbox中心固定で(factor_x, factor_y)倍に変換する。
+        縦横が同倍率なら円弧はそのまま中心・半径をスケールする。
+        縦横で倍率が異なる場合、円は楕円になりGRBLのG2/G3では表現できないため、
+        円弧を直線の集まりに変換してから座標を変換する。"""
         pts = [p for path in entry['paths'] for p in path.get_display_points()]
         if not pts:
             return
@@ -1156,17 +1368,32 @@ class PlasmaCamApp:
         cy = (min(ys) + max(ys)) / 2
 
         def sp(p):
-            return (cx + (p[0] - cx) * factor, cy + (p[1] - cy) * factor)
+            return (cx + (p[0] - cx) * factor_x, cy + (p[1] - cy) * factor_y)
+
+        uniform = abs(factor_x - factor_y) < 1e-9
 
         for path in entry['paths']:
+            new_segments = []
             for seg in path.segments:
-                seg.start = sp(seg.start)
-                seg.end = sp(seg.end)
-                if seg.type == 'arc':
+                if seg.type == 'arc' and not uniform:
+                    # 非一様倍率では円が楕円になりG2/G3で表現できないため、
+                    # 円弧を直線の集まりに変換してから座標変換する
+                    arc_pts = arc_to_points(seg.data, resolution=36)
+                    for i in range(len(arc_pts) - 1):
+                        p1, p2 = sp(arc_pts[i]), sp(arc_pts[i + 1])
+                        new_segments.append(Segment('line', p1, p2, (p1, p2)))
+                elif seg.type == 'arc':
                     acx, acy, r, sa, ea, ccw = seg.data
-                    seg.data = (*sp((acx, acy)), r * factor, sa, ea, ccw)
+                    seg.start = sp(seg.start)
+                    seg.end = sp(seg.end)
+                    seg.data = (*sp((acx, acy)), r * factor_x, sa, ea, ccw)
+                    new_segments.append(seg)
                 else:
+                    seg.start = sp(seg.start)
+                    seg.end = sp(seg.end)
                     seg.data = (seg.start, seg.end)
+                    new_segments.append(seg)
+            path.segments = new_segments
             path._cache = {}
 
     def _delete_selected_file(self):
@@ -1322,11 +1549,14 @@ class PlasmaCamApp:
                   'USBケーブル・ノイズ対策を確認して再接続してください', 'error')
 
     def _send_serial(self, cmd: str):
-        """GUIスレッドからノンブロッキング送信 — キューに積むだけ"""
+        """GUIスレッドからノンブロッキング送信 — キューに積むだけ。
+        X/Y入れ替え・A軸連動は、ここで変換してからキューに積む
+        （ログにも実際に送る内容がそのまま出るようにするため）。"""
         if not self.ser or not self.ser.is_open:
             return
-        self._tx_queue.put(('line', cmd.strip()))
-        self._log_terminal(f'>>> {cmd.strip()}', 'send')
+        prepared = self._prepare_line_for_serial(cmd.strip())
+        self._tx_queue.put(('line', prepared))
+        self._log_terminal(f'>>> {prepared}', 'send')
 
     def _send_realtime(self, byte: bytes):
         """リアルタイム1バイトコマンド（! ~ Ctrl-X など）— 即時送信。
@@ -1356,6 +1586,46 @@ class PlasmaCamApp:
                 break
             self.ser.write((data + '\n').encode())
 
+    def _swap_xy_line(self, line: str) -> str:
+        """「X/Y軸を入れ替えて送信」ON時、送信直前の1行でX⇔Y・I⇔J・G2⇔G3を
+        入れ替える。配線でX軸用ドライバーとY軸用ドライバーが逆に挿さっている
+        機体向けの応急処置（本来は結線をやり直す方が望ましい）。
+        円弧はX/Y入れ替え＝鏡映になるため、向き(G2/G3)も同時に反転させないと
+        逆回りの円弧になってしまう。"""
+        if not self.swap_xy_axes.get():
+            return line
+        line = re.sub(r'([XY])(-?\d+\.?\d*)',
+                      lambda m: ('Y' if m.group(1) == 'X' else 'X') + m.group(2), line)
+        line = re.sub(r'([IJ])(-?\d+\.?\d*)',
+                      lambda m: ('J' if m.group(1) == 'I' else 'I') + m.group(2), line)
+        m2 = re.match(r'^(G0?2)\b', line)
+        m3 = re.match(r'^(G0?3)\b', line)
+        if m2:
+            line = 'G3' + line[len(m2.group(1)):]
+        elif m3:
+            line = 'G2' + line[len(m3.group(1)):]
+        return line
+
+    def _sync_a_axis_line(self, line: str) -> str:
+        """「A軸をX軸に連動させる」ON時、X座標を含む行に同じ値のA座標を追加する。
+        ガントリーの2本目モーターがA軸ドライバーに挿さっている機体向け。
+        既にA軸の指定がある行（$系コマンドなど）はそのまま触らない。"""
+        if not self.sync_a_to_x.get():
+            return line
+        if 'A' in line:
+            return line
+        m = re.search(r'X(-?\d+\.?\d*)', line)
+        if m:
+            line = line + f' A{m.group(1)}'
+        return line
+
+    def _prepare_line_for_serial(self, line: str) -> str:
+        """送信直前の1行にA軸連動・X/Y入れ替えを順番に適用する。
+        A軸連動はジョグパネルが意図した方の「X」に追従させたいので、
+        X/Y入れ替えより先に判定する（入れ替えを併用していても、
+        A軸が正しく元のX移動量に追従するように）。"""
+        return self._swap_xy_line(self._sync_a_axis_line(line))
+
     # ------------------------------------------------------------------ terminal log (コンソール表示に統合)
     def _log_terminal(self, text, tag=None):
         """旧terminal → self.console に転送"""
@@ -1381,6 +1651,13 @@ class PlasmaCamApp:
             self._log_terminal(f'  ⚠ {line}  ({desc})', 'error')
         elif 'ALARM' in line.upper():
             self._log_terminal(f'  🔴 {line}', 'alarm')
+        elif re.match(r'^\$\d+=', line):
+            # GRBL設定行（$N=値）。常にdictへ記録。取り込み中はログに出さない
+            m = re.match(r'^\$(\d+)=(.+)$', line)
+            if m:
+                self._grbl_settings[m.group(1)] = m.group(2).strip()
+            if not self._settings_capture:
+                self._log_terminal(f'  {line}')
         elif line:
             self._log_terminal(f'  {line}')
 
@@ -1421,23 +1698,26 @@ class PlasmaCamApp:
         while self.polling and self.ser and self.ser.is_open:
             try:
                 # ── ストリーミング中はポーリングもTX送信も行わない ──────
-                # _stream_thread が serial_lock でシリアルを占有しているため
-                # _flush_tx_queue（serial_lock なし）と競合してはいけない
+                # フラグチェックだけでは、チェック直後に _stream_thread が
+                # 始まった場合に読み書きが競合しうる（実際に発生していた）。
+                # そのためこのスレッドの送受信一式も serial_lock で確実に
+                # 排他する（_stream_thread 側も同じロックを使用）。
                 if self.streaming:
                     time.sleep(0.05)
                     continue
 
-                # ── TX キューを全部送信 ──────────────────────
-                self._flush_tx_queue()
+                with self.serial_lock:
+                    # ── TX キューを全部送信 ──────────────────
+                    self._flush_tx_queue()
 
-                # ── 状態ポーリング ───────────────────────────
-                self.ser.write(b'?')
+                    # ── 状態ポーリング ───────────────────────
+                    self.ser.write(b'?')
 
-                # 受信データをためてから処理（ノンブロッキング read）
-                time.sleep(0.08)
-                waiting = self.ser.in_waiting
-                if waiting:
-                    rx_buf += self.ser.read(waiting).decode('utf-8', errors='ignore')
+                    # 受信データをためてから処理（ノンブロッキング read）
+                    time.sleep(0.08)
+                    waiting = self.ser.in_waiting
+                    if waiting:
+                        rx_buf += self.ser.read(waiting).decode('utf-8', errors='ignore')
 
                 # 改行で切り出して処理
                 while '\n' in rx_buf:
@@ -1461,9 +1741,17 @@ class PlasmaCamApp:
     def _parse_position(self, resp):
         m = re.search(r'[MW]Pos:([-\d.]+),([-\d.]+),?([-\d.]*)', resp)
         if m:
-            x, y = float(m.group(1)), float(m.group(2))
+            px_, py_ = float(m.group(1)), float(m.group(2))
             z = float(m.group(3)) if m.group(3) else None
+            # X/Y入れ替え設定がONの間は、GRBLが返す実位置(物理軸)も
+            # 入れ替えてソフト内部（論理軸＝DXF基準）の座標として扱う
+            if self.swap_xy_axes.get():
+                x, y = py_, px_
+            else:
+                x, y = px_, py_
             self.torch_x, self.torch_y = x, y
+            if z is not None:
+                self.torch_z = z
             self.root.after(0, lambda: self._update_torch_display(x, y, z))
         if resp and not resp.startswith('<'):
             self.root.after(0, lambda r=resp: self._log(f'<<< {r}', 'recv'))
@@ -1488,7 +1776,7 @@ class PlasmaCamApp:
     # ------------------------------------------------------------------ jog / machine
     _JOG_MIN_INTERVAL = 0.15   # 最小ジョグ間隔(秒) — これより速い連打は無視
 
-    def _jog(self, dx, dy, dz=0):
+    def _jog(self, dx, dy, dz=0, big=False):
         if not self.ser or not self.ser.is_open:
             messagebox.showwarning('警告', '先に接続してください')
             return
@@ -1499,7 +1787,7 @@ class PlasmaCamApp:
             return
         self._last_jog_time = now
 
-        step = float(self.jog_step.get())
+        step = float(self.jog_step_big.get()) if big else float(self.jog_step.get())
         speed = int(float(self.jog_speed.get()))
         axis = ''
         if dx:
@@ -1521,6 +1809,39 @@ class PlasmaCamApp:
             messagebox.showwarning('警告', '先に接続してください')
             return
         self._send_serial('G90 G0 X0 Y0')
+
+    def _layout_bounds(self, margin=0.0):
+        """全DXFパスの表示点から外接矩形 (xmin, ymin, xmax, ymax) を返す。
+        margin だけ四方に広げる（外形リードインのはみ出し分）。パス無しならNone。"""
+        xs, ys = [], []
+        for entry in self.dxf_entries:
+            ox, oy = entry['offset_x'], entry['offset_y']
+            for path in entry['paths']:
+                for p in path.get_display_points():
+                    xs.append(p[0] + ox)
+                    ys.append(p[1] + oy)
+        if not xs:
+            return None
+        return (min(xs) - margin, min(ys) - margin,
+                max(xs) + margin, max(ys) + margin)
+
+    def _cut_origin_point(self):
+        """「現在位置を起点に切断」で基準にする角の座標 (x, y) を返す。
+        cut_origin_corner（左下/右下/左上/右上）で選ぶ。パス無しならNone。
+        外接矩形はリードイン分だけ広げてあるので、鉄板の角にこの点を合わせれば
+        リードインを含む全体がその角より内側（切断は+方向）に必ず収まる。"""
+        try:
+            margin = float(self.lead_in_length.get())
+        except (ValueError, AttributeError):
+            margin = 0.0
+        b = self._layout_bounds(margin)
+        if b is None:
+            return None
+        xmin, ymin, xmax, ymax = b
+        corner = self.cut_origin_corner.get()
+        cx = xmax if '右' in corner else xmin
+        cy = ymax if '上' in corner else ymin
+        return (cx, cy)
 
     def _frame_test_run(self):
         """切断範囲の外枠をトーチOFFのままなぞる試走。
@@ -1569,17 +1890,13 @@ class PlasmaCamApp:
                 'G0 X0 Y0']
 
         if self.cut_from_current_pos.get():
-            # 本番と同じく「現在のトーチ位置＝最初の切断点」の座標系で枠をなぞり、
+            # 本番と同じく「現在のトーチ位置＝図形の選んだ角」の座標系で枠をなぞり、
             # 最後はG92を解除してから真の原点へ戻る（_send_gcodeと同じ手順）
-            try:
-                gcode = self._build_gcode(self._get_settings())
-                fx, fy = self._find_first_xy(
-                    [l.strip() for l in gcode.split('\n')])
-            except Exception:
-                fx = fy = None
-            if fx is None:
-                messagebox.showwarning('警告', '切断開始点が計算できませんでした')
+            origin = self._cut_origin_point()
+            if origin is None:
+                messagebox.showwarning('警告', '基準点が計算できませんでした')
                 return
+            fx, fy = origin
             cmds = ([f'G92 X{fx:.3f} Y{fy:.3f}'] + cmds[:-1]
                     + ['G92.1', 'G0 X0 Y0'])
 
@@ -1619,20 +1936,6 @@ class PlasmaCamApp:
     def _resume(self):
         self._send_realtime(b'~')
 
-    def _find_first_xy(self, lines):
-        """Gコード行リストから最初のX,Y両方を含む行のXY座標を返す。
-        見つからなければ (None, None)。"""
-        x_re = re.compile(r'X(-?\d+\.?\d*)')
-        y_re = re.compile(r'Y(-?\d+\.?\d*)')
-        for line in lines:
-            if not line or line.startswith('$') or line.startswith(';'):
-                continue
-            mx = x_re.search(line)
-            my = y_re.search(line)
-            if mx and my:
-                return float(mx.group(1)), float(my.group(1))
-        return None, None
-
     # ノイズで破損した行をスキップしてよいのは「XY平面の移動だけの行」に限る。
     # G90/G91/G92(座標系)・Z移動・M系(トーチ)・G4(待機)・$系は、
     # 1行欠けると以降の座標やトーチ状態が全部狂うためスキップ禁止。
@@ -1642,6 +1945,193 @@ class PlasmaCamApp:
     def _is_skippable_line(self, line):
         """破損時にスキップしても安全な行か（XY移動のみの行だけTrue）"""
         return bool(self._SKIPPABLE_RE.match(line.strip().upper()))
+
+    # ------------------------------------------------------------------ GRBL設定 バックアップ/復元
+    def _read_grbl_settings(self, timeout=2.0):
+        """$$ を送って現在のGRBL設定を {番号:値} で読み取る。
+        バックグラウンドスレッドから呼ぶこと（最大 timeout 秒ブロックする）。
+        読めなければ空dict。"""
+        self._grbl_settings = {}
+        self._settings_capture = True
+        try:
+            self._send_serial('$$')
+            deadline = time.monotonic() + timeout
+            last_n, stable = -1, 0
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                n = len(self._grbl_settings)
+                if n > 0 and n == last_n:
+                    stable += 1
+                    if stable >= 4:      # 0.4秒増えなければ受信完了とみなす
+                        break
+                else:
+                    stable = 0
+                last_n = n
+        finally:
+            self._settings_capture = False
+        return dict(self._grbl_settings)
+
+    @staticmethod
+    def _grbl_diff(backup, cur):
+        """バックアップと現在値の差分 {番号:(正しい値, 今の値)} を返す。"""
+        return {k: (backup[k], cur.get(k, '(無し)'))
+                for k in backup if cur.get(k) != backup[k]}
+
+    def _grbl_backup(self):
+        """現在のGRBL設定を「正しい設定」としてファイルに保存する。"""
+        if not self.ser or not self.ser.is_open:
+            messagebox.showwarning('警告', '先に接続してください')
+            return
+        if self.streaming:
+            return
+        if not messagebox.askyesno(
+                '確認',
+                '今のGRBL設定を「正しい設定」として保存します。\n\n'
+                '※ $$ の値が正常なことを確認してから実行してください。\n'
+                '（この保存値が、あとで復元するときの基準になります）'):
+            return
+        threading.Thread(target=self._grbl_backup_thread, daemon=True).start()
+
+    def _grbl_backup_thread(self):
+        vals = self._read_grbl_settings()
+        if not vals:
+            self.root.after(0, lambda: messagebox.showerror(
+                'エラー', 'GRBL設定を読み取れませんでした。\n接続を確認してください。'))
+            return
+        try:
+            settings_manager.save_grbl(vals)
+        except Exception as e:
+            self.root.after(0, lambda m=str(e): messagebox.showerror('エラー', f'保存に失敗しました:\n{m}'))
+            return
+        self.root.after(0, lambda n=len(vals):
+                        self._log(f'💾 GRBL設定をバックアップしました（{n}項目）', 'info'))
+        self.root.after(0, lambda n=len(vals): messagebox.showinfo(
+            '完了', f'GRBL設定を保存しました（{n}項目）。\n'
+                    'この値が今後の復元の基準になります。'))
+
+    def _grbl_check_restore(self):
+        """現在のGRBL設定をバックアップと照合し、違えば復元を提案する（手動）。"""
+        if not self.ser or not self.ser.is_open:
+            messagebox.showwarning('警告', '先に接続してください')
+            return
+        if self.streaming:
+            return
+        backup = settings_manager.load_grbl()
+        if not backup:
+            messagebox.showwarning(
+                'バックアップ無し',
+                'まだ保存された設定がありません。\n'
+                '先に「GRBL設定を保存（バックアップ）」を実行してください。')
+            return
+        threading.Thread(target=self._grbl_check_thread, args=(backup,), daemon=True).start()
+
+    def _grbl_check_thread(self, backup):
+        cur = self._read_grbl_settings()
+        if not cur:
+            self.root.after(0, lambda: messagebox.showerror(
+                'エラー', 'GRBL設定を読み取れませんでした。'))
+            return
+        diffs = self._grbl_diff(backup, cur)
+        self.root.after(0, lambda d=diffs: self._grbl_diffs_result(d))
+
+    def _grbl_diffs_result(self, diffs):
+        if not diffs:
+            self._log('✅ GRBL設定は正常です（バックアップと一致）', 'info')
+            messagebox.showinfo('チェック完了',
+                                'GRBL設定はバックアップと一致しています。正常です。')
+            return
+        detail = '\n'.join(f'  ${k}:  今={bad}  →  正={good}'
+                           for k, (good, bad) in sorted(diffs.items(), key=lambda x: int(x[0])))
+        self._log(f'⚠ GRBL設定が {len(diffs)}項目 変化しています', 'error')
+        if messagebox.askyesno(
+                '設定が変化しています',
+                f'次の設定がバックアップと違います:\n\n{detail}\n\n'
+                '正しい値に復元しますか？'):
+            self._grbl_restore(diffs)
+            self._log(f'♻ GRBL設定を復元しました（{len(diffs)}項目）。$$ で確認できます', 'info')
+            messagebox.showinfo('復元', '復元コマンドを送信しました。\n'
+                                        '「GRBL設定チェック」を再実行すると確認できます。')
+
+    def _grbl_restore(self, diffs):
+        """差分のあった設定だけ、保存された正しい値に書き戻す。"""
+        for k, (good, _bad) in diffs.items():
+            self._send_serial(f'${k}={good}')
+
+    # ------------------------------------------------------------------ 高さマップ（不陸補正）
+    def _interpolate_height(self, mx, my):
+        """登録した測定点(機械座標)から、逆距離加重法(IDW)で
+        (mx, my)位置の高さを補間する。測定点が無ければNone。"""
+        pts = self.height_map_points
+        if not pts:
+            return None
+        for px_, py_, pz_ in pts:
+            if (mx - px_) ** 2 + (my - py_) ** 2 < 1e-6:
+                return pz_
+        weights = [1.0 / ((mx - px_) ** 2 + (my - py_) ** 2) for px_, py_, _ in pts]
+        wsum = sum(weights)
+        return sum(w * pz_ for w, (_, _, pz_) in zip(weights, pts)) / wsum
+
+    def _apply_height_compensation(self, lines, warp_origin_x, warp_origin_y,
+                                    start_x, start_y, start_z):
+        """不陸補正: 板の各測定点の高さの差に応じて、各発火(M3)の直前に
+        絶対移動でZを補正する行を挿入する。
+
+        補正の基準は「送信開始位置(start_x, start_y)での高さ」とし、
+        そこでの補正量が0になるようにする（測定点が送信開始位置だけの
+        場合は何も変わらない、既存動作と一致させるため）。
+        Gコード中のZ移動は全て相対移動(G91 / G0 Z.. / G90の3行)なので、
+        その実行を1行ずつ追跡して「今の絶対Z」を把握しながら、
+        発火の直前にだけ絶対移動で補正を割り込ませる
+        （発火前＝トーチは既に退避高さにいる安全なタイミングのため）。"""
+        if not self.height_map_points:
+            return lines
+
+        base_h = self._interpolate_height(start_x, start_y)
+        if base_h is None:
+            return lines
+
+        out = []
+        cur_wx, cur_wy = start_x - warp_origin_x, start_y - warp_origin_y
+        cur_z = start_z
+        n = len(lines)
+        i = 0
+        while i < n:
+            line = lines[i]
+
+            if (line.strip() == 'G91' and i + 2 < n
+                    and lines[i + 2].strip() == 'G90'):
+                mz = re.match(r'^G0 Z(-?[\d.]+)$', lines[i + 1].strip())
+                if mz:
+                    cur_z += float(mz.group(1))
+
+            mx = re.search(r'X(-?[\d.]+)', line)
+            my = re.search(r'Y(-?[\d.]+)', line)
+            if mx:
+                cur_wx = float(mx.group(1))
+            if my:
+                cur_wy = float(my.group(1))
+
+            if line.strip().startswith('M3'):
+                machine_x = cur_wx + warp_origin_x
+                machine_y = cur_wy + warp_origin_y
+                h = self._interpolate_height(machine_x, machine_y)
+                if h is not None:
+                    offset = h - base_h
+                    if abs(offset) > 1e-6:
+                        cur_z += offset
+                        out.append('G90')
+                        out.append(f'G0 Z{cur_z:.3f}')
+
+            out.append(line)
+            i += 1
+
+        return out
+
+    def show_height_map_window(self):
+        if not self.ser or not self.ser.is_open:
+            messagebox.showwarning('警告', '先に接続してください')
+            return
+        HeightMapWindow(self.root, self)
 
     # ------------------------------------------------------------------ G-code streaming
     def _send_gcode(self):
@@ -1661,6 +2151,9 @@ class PlasmaCamApp:
         if not messagebox.askyesno('確認', 'Gコードを機械に送信します。\nよろしいですか？'):
             return
 
+        # 送信直前のトーチ物理位置を記録しておき、走行終了後にここへ戻す
+        start_x, start_y, start_z = self.torch_x, self.torch_y, self.torch_z
+
         gcode = self._build_gcode(settings)
         lines = []
         for l in gcode.split('\n'):
@@ -1678,13 +2171,22 @@ class PlasmaCamApp:
             except queue.Empty: break
 
         # 現在位置を起点に切断する場合:
-        # Gコード内の最初のXY移動先座標を読み取り、
-        # 「現在のトーチ物理位置 = その座標」となるようG92で作業原点を設定する。
-        # 座標値は一切変更しないのでX/Yがマイナスになる問題が発生しない。
+        # 図形全体の外接矩形の「選んだ角」を基準点とし、
+        # 「現在のトーチ物理位置 = その角」となるようG92で作業原点を設定する。
+        # こうすると鉄板の角にトーチを合わせるだけで、切断が必ず内側(+方向)に
+        # 収まり、材料の無駄が出ない。座標値は変更しないのでマイナス移動も無い。
+        warp_origin_x, warp_origin_y = 0.0, 0.0
         if self.cut_from_current_pos.get():
-            fx, fy = self._find_first_xy(lines)
-            if fx is not None:
-                # 先頭に G92 を追加（現在トーチ位置 = DXF最初の切断点）
+            origin = self._cut_origin_point()
+            if origin is not None:
+                fx, fy = origin
+                # G92 X{fx} Y{fy} は「今の機械座標(start_x,start_y) = 作業座標(fx,fy)」
+                # という意味。作業座標wxに対応する機械座標は
+                # wx + (start_x - fx) であり、+fx ではない
+                # （2026-07-28: ここが+fxになっていたバグを修正。
+                #   安全範囲が実際とズレて誤検知を起こしていた可能性が高い）
+                warp_origin_x, warp_origin_y = start_x - fx, start_y - fy
+                # 先頭に G92 を追加（現在トーチ位置 = 図形の選んだ角）
                 lines = [f'G92 X{fx:.3f} Y{fy:.3f}'] + lines
                 # 末尾の「G0 X0 Y0」（ホーム移動）の前に G92.1 を挿入する。
                 # G92 が有効なままだと G0 X0 Y0 がマシン座標の負の位置に移動し
@@ -1698,13 +2200,51 @@ class PlasmaCamApp:
                 self.torch_y = fy
                 self.root.after(0, lambda: self._update_torch_display(fx, fy))
 
-        # GRBLアラーム解除 ($X) を先頭に追加
+        # 走行終了後、原点(0,0)ではなく送信直前の物理位置へ戻す。
+        # （G92使用時はG92.1で解除済みなので、ここは真のマシン座標で良い）
+        for i in range(len(lines) - 1, -1, -1):
+            if lines[i].strip().upper() == 'G0 X0 Y0':
+                lines[i] = f'G0 X{start_x:.3f} Y{start_y:.3f}'
+                break
+
+        # 高さマップ（不陸補正）: 測定点が登録されていれば、各発火の直前に
+        # その場所の高さに合わせたZ補正を割り込ませる
+        if self.height_map_enabled.get():
+            lines = self._apply_height_compensation(
+                lines, warp_origin_x, warp_origin_y, start_x, start_y, start_z)
+
+        # 座標ワープ検知用の安全範囲（作業図形のbbox + 余裕）を計算する。
+        # GRBLの通信にはチェックサムが無く、ノイズで座標の数値が化けても
+        # 文法上は正常な行としてそのまま実行されてしまう。実際の位置が
+        # この範囲を大きく外れたら異常とみなしてストリーミングを中断する。
+        xs, ys = [start_x], [start_y]  # 末尾の開始位置への復帰も許容範囲に含める
+        for entry in self.dxf_entries:
+            ox, oy = entry['offset_x'], entry['offset_y']
+            for path in entry['paths']:
+                for p in path.get_display_points():
+                    xs.append(p[0] + ox + warp_origin_x)
+                    ys.append(p[1] + oy + warp_origin_y)
+        try:
+            warp_margin = float(self.lead_in_length.get()) + 50.0
+        except ValueError:
+            warp_margin = 50.0
+        safe_bounds = (min(xs) - warp_margin, max(xs) + warp_margin,
+                       min(ys) - warp_margin, max(ys) + warp_margin)
+
+        # GRBL設定の自動照合・自動書き込みはしない（2026-07-21変更）。
+        # 設定確認は設定タブの「🔍設定チェック/復元」ボタンをユーザーが
+        # 明示的に押したときだけ行う。ここではそのまま送信する。
+        self.send_btn.config(state=tk.DISABLED)
+        self._begin_stream(lines, safe_bounds)
+
+    def _begin_stream(self, lines, safe_bounds=None):
+        """GRBLアラーム解除($X)を先頭に付けてストリーミングを開始する。"""
         lines = ['$X', ''] + lines
         self.streaming = True
         self.send_btn.config(state=tk.DISABLED)
-        threading.Thread(target=self._stream_thread, args=(lines,), daemon=True).start()
+        threading.Thread(target=self._stream_thread, args=(lines, safe_bounds), daemon=True).start()
 
-    def _stream_thread(self, lines):
+    def _stream_thread(self, lines, safe_bounds=None):
         """GRBLバッファ充填方式ストリーミング (128バイトバッファ活用)"""
         GRBL_BUF = 128
         total = len(lines)
@@ -1717,6 +2257,13 @@ class PlasmaCamApp:
         error_skip_count = 0  # 連続でスキップした行数（ok受信でリセット）
         skipped_total = 0     # ジョブ全体でスキップした行数（完了報告用）
         MAX_ERROR_SKIP = 5    # 連続でこれを超えたら異常と判断して停止
+        POSCHECK_SEC = 3.0  # 座標ワープ検知の?問い合わせ間隔（秒）。
+                            # 行数基準だと、細かい線分が大量にある図形で
+                            # ?を異常な頻度で送ってしまい、それ自体が通信の
+                            # 負荷になっていた可能性があるため時間基準にした
+        last_poscheck_time = time.monotonic()
+        warp_strike = 0          # 範囲外が連続した回数（移動中の一時的なズレを区別するため）
+        WARP_STRIKE_LIMIT = 2    # これ以上連続したら異常と判断
 
         self.ser.timeout = 2  # ストリーミング中は少し長め
         self.ser.reset_input_buffer()  # 残留データをクリア（ポーリング応答など）
@@ -1733,7 +2280,7 @@ class PlasmaCamApp:
 
                 # バッファに余裕があれば次の行を送信
                 while sent_count < total:
-                    line = lines[sent_count]
+                    line = self._prepare_line_for_serial(lines[sent_count])
                     encoded = (line + '\n').encode()
                     ln = len(encoded)
                     if buf_used + ln > GRBL_BUF and line_lens:
@@ -1743,6 +2290,20 @@ class PlasmaCamApp:
                     line_lens.append(ln)
                     buf_used += ln
                     sent_count += 1
+
+                # 座標ワープ検知: 一定時間ごとに?で実位置を問い合わせる
+                # （?はGRBLのリアルタイムコマンドでバッファを消費しない。
+                #   行数基準だと細かい線分の多い図形で送りすぎてしまうため
+                #   時間基準にしている）
+                now_mono = time.monotonic()
+                if (safe_bounds is not None
+                        and now_mono - last_poscheck_time >= POSCHECK_SEC):
+                    last_poscheck_time = now_mono
+                    try:
+                        with self.serial_lock:
+                            self.ser.write(b'?')
+                    except Exception:
+                        pass
 
                 # GRBLからの応答を1行読む
                 with self.serial_lock:
@@ -1756,7 +2317,8 @@ class PlasmaCamApp:
                     # 動いていれば <Run...> 等が返り、誤停止を防げる。
                     if timeout_count >= 2:
                         try:
-                            self.ser.write(b'?')
+                            with self.serial_lock:
+                                self.ser.write(b'?')
                         except Exception:
                             pass
                     waiting = self.ser.in_waiting
@@ -1834,6 +2396,34 @@ class PlasmaCamApp:
                                     self._log(f'🔴🔴🔴 ALARM発生 (行{n}付近): {r}', 'error'))
                     break
 
+                elif r_low.startswith('grbl') or 'to unlock' in r_low:
+                    # 起動バナー（Grbl 1.1h ['$' for help]）や起動時ロックの
+                    # メッセージを切断中に受信した＝基板が再起動した。
+                    # 再起動でGRBL内の未実行コマンドは破棄され、G92原点や
+                    # G90/G91等のモードも初期化されるため、続行すると
+                    # 「区間の切り飛ばし」や「原点ズレの切断」になる。
+                    # 「okがノイズで欠落」の復旧ロジックに誤判定させず必ず停止する
+                    error_msg = (
+                        f'GRBLが切断中に再起動しました: {resp}\n'
+                        f'行 {ack_count+1} 付近で発生\n\n'
+                        '再起動でGRBL内の未実行コマンドと作業原点(G92)が消えるため、\n'
+                        '続行せず停止しました。\n\n'
+                        '再開する前に:\n'
+                        '1. 🔍設定チェック/復元 でGRBL設定の化けを確認\n'
+                        '2. ジョブを最初からやり直してください\n'
+                        '（再起動の原因は電源の瞬間低下やノイズが疑われます）')
+                    self.root.after(0, lambda r=resp, n=ack_count+1: self._log(
+                        f'🔴🔴🔴 GRBL再起動を検知 (行{n}付近): {r} → 停止', 'error'))
+                    try:
+                        # PC側で送信待ちのデータを破棄し、再起動後のGRBLに
+                        # 残りのコマンドが中途半端に届いて実行されるのを防ぐ。
+                        # さらにCtrl-Xで、既にGRBL側に届いていた分も破棄する
+                        self.ser.reset_output_buffer()
+                        self._send_realtime(b'\x18')
+                    except Exception:
+                        pass
+                    break
+
                 elif resp.startswith('<'):
                     # ? 生存確認への応答（状態レポート）— 位置と状態を画面に反映
                     self._parse_position(resp)
@@ -1851,6 +2441,36 @@ class PlasmaCamApp:
                         self.root.after(0, lambda n=lost: self._log(
                             f'♻ ok応答{n}件がノイズで欠落 → 行数カウントを復旧して続行',
                             'info'))
+
+                    # 座標ワープ検知: 実位置(MPos)が図形の範囲を大きく外れて
+                    # いたら、通信ノイズで座標の数値が化けたとみなし停止する
+                    # （GRBLにチェックサムが無いため、化けても文法上正常な行は
+                    #   エラーにならずそのまま実行されてしまう）。
+                    # ただし早送り移動の途中でたまたま確認すると、まだ目的地に
+                    # 到着していないだけで一時的に範囲外に見えることがあるため、
+                    # 1回だけでは止めず、2回連続で範囲外が出たときのみ異常とする
+                    # （移動中の一時的なズレなら次の確認で範囲内に戻るはず）。
+                    if safe_bounds is not None:
+                        xmin, xmax, ymin, ymax = safe_bounds
+                        px, py = self.torch_x, self.torch_y
+                        if not (xmin <= px <= xmax and ymin <= py <= ymax):
+                            warp_strike += 1
+                        else:
+                            warp_strike = 0
+                        if warp_strike >= WARP_STRIKE_LIMIT:
+                            error_msg = (
+                                f'座標ワープ検知: 実位置 X{px:.3f} Y{py:.3f} が'
+                                f'想定範囲(X {xmin:.1f}〜{xmax:.1f} '
+                                f'/ Y {ymin:.1f}〜{ymax:.1f})を{warp_strike}回連続で外れました\n'
+                                '通信ノイズで座標が化けた可能性が高いため停止しました')
+                            self.root.after(0, lambda x=px, y=py, n=warp_strike: self._log(
+                                f'🔴🔴🔴 座標ワープ検知: X{x:.3f} Y{y:.3f} が'
+                                f'想定範囲外({n}回連続) → 緊急停止', 'error'))
+                            try:
+                                self._send_realtime(b'\x18')  # Ctrl-X ソフトリセット
+                            except Exception:
+                                pass
+                            break
 
                 elif resp:
                     self.root.after(0, lambda r=resp: self._log(f'<<< {r}', 'recv'))
@@ -1958,7 +2578,8 @@ class PlasmaCamApp:
                 'paths': paths,
                 'offset_x': ox,
                 'offset_y': oy,
-                'scale': 1.0,
+                'scale_x': 1.0,
+                'scale_y': 1.0,
                 'path_types': path_types,
             })
 
@@ -2014,7 +2635,8 @@ class PlasmaCamApp:
                 'paths': paths,
                 'offset_x': init_ox,
                 'offset_y': init_oy,
-                'scale': 1.0,
+                'scale_x': 1.0,
+                'scale_y': 1.0,
                 'path_types': path_types,  # キャッシュ
             })
             self._cam_plan = None  # DXF変更時はCAM計画をリセット
@@ -2042,6 +2664,17 @@ class PlasmaCamApp:
             'cut_z_height':     float(self.cut_z_height.get()),
             'home_z_clearance': float(self.home_z_clearance.get()),
             'stencil_mode':     self.stencil_mode.get(),
+            'swap_xy_axes':     self.swap_xy_axes.get(),
+            'sync_a_to_x':      self.sync_a_to_x.get(),
+            # 切断間の最短間隔(秒)。0で無効（手動発火）。移動時間を差し引く
+            'cool_total_sec':   float(self.cool_total_sec_var.get()),
+            # 初回発火の待ち(秒)。最初の穴だけ着火に要する時間を確保。0で無効
+            'first_fire_sec':   float(self.first_fire_sec.get()),
+            # コーナー減速（厚板用）。corner_speed 0で無効
+            'corner_speed':     float(self.corner_speed.get()),
+            'corner_angle':     float(self.corner_angle.get()),
+            'corner_dist':      float(self.corner_dist.get()),
+            'corner_small_r':   float(self.corner_small_r.get()),
         }
 
     def _stencil_toggled(self):
@@ -3159,6 +3792,98 @@ class SimWindow:
     def _on_close(self):
         self._stop()
         self._win.destroy()
+
+
+# ======================================================================
+# HeightMapWindow: 高さマップ（不陸補正）の測定点登録
+# ======================================================================
+class HeightMapWindow:
+    def __init__(self, parent, app):
+        self.app = app
+
+        win = tk.Toplevel(parent)
+        win.title('📏 高さマップ（不陸補正）')
+        win.geometry('420x440')
+        win.transient(parent)  # メイン画面の子ウィンドウにして、裏に隠れないようにする
+        self._win = win
+
+        tk.Label(
+            win,
+            text='メイン画面のジョグでZ軸を下げ、鉄板に触れた位置で\n'
+                 '「ここの高さを登録」を押してください。\n'
+                 '板の上の何か所か（四隅など）で繰り返すと、切断時に\n'
+                 'その場所の高さに合わせてZを自動補正します。',
+            font=('Yu Gothic UI', 9), fg='#555', justify=tk.LEFT,
+        ).pack(padx=10, pady=(10, 4), anchor='w')
+
+        self._pos_label = ttk.Label(win, text='現在位置: ---',
+                                     font=('Yu Gothic UI', 10, 'bold'))
+        self._pos_label.pack(pady=(0, 6))
+
+        ttk.Button(win, text='📍 ここの高さを登録',
+                   command=self._register).pack(fill=tk.X, padx=10, pady=(0, 6))
+
+        list_frame = ttk.Frame(win)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=10)
+        cols = ('idx', 'x', 'y', 'z')
+        self._tv = ttk.Treeview(list_frame, columns=cols, show='headings', height=8)
+        for c, label, w in [('idx', '#', 30), ('x', 'X', 90),
+                             ('y', 'Y', 90), ('z', 'Z', 90)]:
+            self._tv.heading(c, text=label)
+            self._tv.column(c, width=w, anchor='center')
+        self._tv.pack(fill=tk.BOTH, expand=True, side=tk.LEFT)
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self._tv.yview)
+        self._tv.config(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        btn_row = ttk.Frame(win)
+        btn_row.pack(fill=tk.X, padx=10, pady=6)
+        ttk.Button(btn_row, text='選択を削除',
+                   command=self._delete_selected).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 2))
+        ttk.Button(btn_row, text='全部クリア',
+                   command=self._clear_all).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2, 0))
+
+        ttk.Checkbutton(win, text='切断時にこの高さマップで補正する',
+                        variable=self.app.height_map_enabled).pack(padx=10, pady=(4, 2), anchor='w')
+
+        ttk.Button(win, text='閉じる', command=win.destroy).pack(fill=tk.X, padx=10, pady=(4, 10))
+
+        self._refresh_list()
+        self._update_pos_loop()
+
+    def _update_pos_loop(self):
+        if not self._win.winfo_exists():
+            return
+        self._pos_label.config(
+            text=f'現在位置: X={self.app.torch_x:.3f}  '
+                 f'Y={self.app.torch_y:.3f}  Z={self.app.torch_z:.3f}')
+        self._win.after(300, self._update_pos_loop)
+
+    def _register(self):
+        pt = (self.app.torch_x, self.app.torch_y, self.app.torch_z)
+        self.app.height_map_points.append(pt)
+        self._refresh_list()
+
+    def _refresh_list(self):
+        self._tv.delete(*self._tv.get_children())
+        for i, (x, y, z) in enumerate(self.app.height_map_points):
+            self._tv.insert('', tk.END, iid=str(i),
+                             values=(i + 1, f'{x:.3f}', f'{y:.3f}', f'{z:.3f}'))
+
+    def _delete_selected(self):
+        sel = self._tv.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        del self.app.height_map_points[idx]
+        self._refresh_list()
+
+    def _clear_all(self):
+        if not self.app.height_map_points:
+            return
+        if messagebox.askyesno('確認', '登録した測定点を全部削除しますか？'):
+            self.app.height_map_points.clear()
+            self._refresh_list()
 
 
 # ======================================================================
