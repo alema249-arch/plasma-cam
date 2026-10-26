@@ -865,7 +865,7 @@ class PlasmaCamApp:
         ttk.Button(t_row, text='削除', width=4,
                    command=self._delete_thickness).pack(side=tk.LEFT, padx=1)
         ttk.Label(tf, text='※ 板厚を選ぶと速度・ピアス待機に反映。新規は板厚を入力し、'
-                           '上の「カット速度」「ピアス待機」を設定してから「登録」',
+                           '上の「カット速度」「ピアス待機」「ピアスZ上昇」「コーナー速度」を設定してから「登録」',
                   font=('', 7), foreground='#777',
                   wraplength=260, justify=tk.LEFT).pack(anchor='w', padx=6, pady=(0, 1))
         self._refresh_thickness_list()
@@ -1009,6 +1009,7 @@ class PlasmaCamApp:
             speed = val   # 旧形式（速度のみの文字列）との互換
             pierce = None
         corner = val.get('corner_speed') if isinstance(val, dict) else None
+        pierce_z = val.get('pierce_z_height') if isinstance(val, dict) else None
         if speed:
             self.feed_rate.set(speed)
         msg = f'📏 板厚 {t}mm → カット速度 {speed} mm/min'
@@ -1018,6 +1019,9 @@ class PlasmaCamApp:
         if corner is not None:
             self.corner_speed.set(corner)
             msg += f'・コーナー速度 {corner} mm/min'
+        if pierce_z is not None:
+            self.pierce_z_height.set(pierce_z)
+            msg += f'・ピアスZ上昇 {pierce_z}mm'
         self._log(msg, 'info')
 
     def _register_thickness(self):
@@ -1045,13 +1049,20 @@ class PlasmaCamApp:
         except ValueError:
             messagebox.showwarning('警告', 'コーナー速度が数値ではありません')
             return
+        pierce_z = self.pierce_z_height.get().strip()
+        try:
+            float(pierce_z)
+        except ValueError:
+            messagebox.showwarning('警告', 'ピアスZ上昇が数値ではありません')
+            return
         self._thickness_speeds[key] = {'speed': speed, 'pierce_delay': pierce,
-                                       'corner_speed': corner}
+                                       'corner_speed': corner,
+                                       'pierce_z_height': pierce_z}
         self._save_settings_quiet()
         self._refresh_thickness_list(select=key)
         self._log(f'💾 板厚 {key}mm = カット速度 {speed} mm/min・'
-                  f'ピアス待機 {pierce}秒・コーナー速度 {corner} mm/min '
-                  f'を登録しました', 'info')
+                  f'ピアス待機 {pierce}秒・ピアスZ上昇 {pierce_z}mm・'
+                  f'コーナー速度 {corner} mm/min を登録しました', 'info')
 
     def _delete_thickness(self):
         t = self._thickness_var.get().strip()
