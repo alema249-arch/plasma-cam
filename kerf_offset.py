@@ -10,6 +10,11 @@ because DXF files do not guarantee a consistent winding convention.
 from shapely.geometry import Polygon
 from typing import List, Optional, Tuple
 
+# オフセット(buffer)で角を丸める細かさ（1/4円あたりの分割数）。
+# 128だと文字のような頂点の多い図形で0.01mm級の線分が大量にでき、シリアル送信が
+# 追いつかず切断中にカクつく。16でも弦の誤差は約0.001mmで切断には影響しない。
+BUFFER_RESOLUTION = 16
+
 
 def _build_poly(path, resolution: int = 128) -> Optional[Polygon]:
     pts = path.get_display_points(resolution=resolution)
@@ -120,7 +125,7 @@ def compute_offset_points(
     try:
         offset_poly = poly.buffer(
             offset_dist,
-            resolution=resolution,
+            resolution=min(resolution, BUFFER_RESOLUTION),
             join_style=1,       # round joins (アーク形状を保持)
         )
     except Exception:
