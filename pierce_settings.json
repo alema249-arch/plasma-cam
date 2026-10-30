@@ -1,34 +1,63 @@
 {
   "settings": {
-    "feed_rate": "900.0",
+    "feed_rate": "1000.0",
     "kerf_width": "1.2",
-    "lead_in_length": "2.0",
-    "lead_in_type": "line",
-    "lead_out_length": "1.5",
-    "pierce_delay": "3.0",
-    "post_cut_delay": "2.0",
-    "pierce_z_height": "2.5",
+    "lead_in_length": "2.5",
+    "lead_in_type": "arc",
+    "lead_out_length": "1.0",
+    "pierce_delay": "0.3",
+    "post_cut_delay": "1.0",
+    "pierce_z_height": "1.5",
     "cut_z_height": "1.5",
-    "home_z_clearance": "10.0"
+    "home_z_clearance": "0.0",
+    "stencil_mode": "False",
+    "swap_xy_axes": "False",
+    "sync_a_to_x": "True",
+    "cool_total_sec": "3.0",
+    "first_fire_sec": "2.5",
+    "hole_direction": "asis",
+    "outer_direction": "cw",
+    "corner_speed": "700.0",
+    "corner_angle": "45.0",
+    "corner_dist": "3.0",
+    "corner_small_r": "16.0"
   },
-  "presets": {
-    "標準": {
-      "hot_start_distance": "50.0",
-      "hot_start_time": "2.5",
-      "hot_pierce_ms": "800",
-      "cold_pierce_ms": "2400"
+  "thickness_speeds": {
+    "1.6": {
+      "speed": "1000",
+      "pierce_delay": "0.3",
+      "corner_speed": "700",
+      "pierce_z_height": "1.5"
     },
-    "夏用": {
-      "hot_start_distance": "60.0",
-      "hot_start_time": "3.0",
-      "hot_pierce_ms": "600",
-      "cold_pierce_ms": "2000"
+    "2.3": {
+      "speed": "1000",
+      "pierce_delay": "0.4",
+      "corner_speed": "600",
+      "pierce_z_height": "1.5"
     },
-    "冬用": {
-      "hot_start_distance": "40.0",
-      "hot_start_time": "2.0",
-      "hot_pierce_ms": "1000",
-      "cold_pierce_ms": "3000"
+    "3.2": {
+      "speed": "800",
+      "pierce_delay": "0.4",
+      "corner_speed": "500",
+      "pierce_z_height": "1.5"
+    },
+    "4.5": {
+      "speed": "700",
+      "pierce_delay": "0.4",
+      "corner_speed": "500",
+      "pierce_z_height": "1.8"
+    },
+    "6": {
+      "speed": "600",
+      "pierce_delay": "0.5",
+      "corner_speed": "350",
+      "pierce_z_height": "1.8"
+    },
+    "9": {
+      "speed": "400",
+      "pierce_delay": "0.7",
+      "corner_speed": "250",
+      "pierce_z_height": "1.8"
     }
   }
 }
