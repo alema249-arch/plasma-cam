@@ -1146,6 +1146,18 @@ class PlasmaCamApp:
                        command=lambda m=mag: self._change_step_z(-m)).grid(
                 row=1, column=c, padx=1)
 
+        # Z軸の大移動距離と専用速度（テーブルの高さ調整を速く行うため。
+        # XYの速度欄とは別に、Zだけ速く動かせる。基板の最高速度($112)が上限）
+        z_fast_row = ttk.Frame(step_f)
+        z_fast_row.pack(fill=tk.X, padx=6, pady=(0, 1))
+        ttk.Label(z_fast_row, text='Z(大):', foreground='#00897B',
+                  font=('', 9, 'bold')).pack(side=tk.LEFT)
+        self.jog_step_z_big = tk.StringVar(value='10')
+        ttk.Entry(z_fast_row, textvariable=self.jog_step_z_big, width=5).pack(side=tk.LEFT, padx=(2, 8))
+        ttk.Label(z_fast_row, text='Z速度:').pack(side=tk.LEFT)
+        self.jog_speed_z = tk.StringVar(value='6000')
+        ttk.Entry(z_fast_row, textvariable=self.jog_speed_z, width=6).pack(side=tk.LEFT, padx=2)
+
         # 大移動の距離と速度は1行にまとめて縦を節約
         speed_row = ttk.Frame(step_f)
         speed_row.pack(fill=tk.X, padx=6, pady=(0, 2))
@@ -1198,6 +1210,11 @@ class PlasmaCamApp:
                    command=lambda: self._jog(0, 0, -1)).grid(row=4, column=0, padx=3, pady=1)
         ttk.Button(btn_grid, text='Z+', width=W,
                    command=lambda: self._jog(0, 0, 1)).grid(row=4, column=4, padx=3, pady=1)
+        # Z大移動（Zの上下を大きく動かすとき用。Z-/Z+の1段上）
+        ttk.Button(btn_grid, text='Z-大', width=W,
+                   command=lambda: self._jog(0, 0, -1, zbig=True)).grid(row=3, column=0, padx=3, pady=1)
+        ttk.Button(btn_grid, text='Z+大', width=W,
+                   command=lambda: self._jog(0, 0, 1, zbig=True)).grid(row=3, column=4, padx=3, pady=1)
 
         mf = ttk.LabelFrame(parent, text='マシン制御')
         mf.pack(fill=tk.X, padx=5, pady=(0, 2))
@@ -1802,7 +1819,7 @@ class PlasmaCamApp:
     # ------------------------------------------------------------------ jog / machine
     _JOG_MIN_INTERVAL = 0.15   # 最小ジョグ間隔(秒) — これより速い連打は無視
 
-    def _jog(self, dx, dy, dz=0, big=False):
+    def _jog(self, dx, dy, dz=0, big=False, zbig=False):
         if not self.ser or not self.ser.is_open:
             messagebox.showwarning('警告', '先に接続してください')
             return
@@ -1815,6 +1832,12 @@ class PlasmaCamApp:
 
         step = float(self.jog_step_big.get()) if big else float(self.jog_step.get())
         speed = int(float(self.jog_speed.get()))
+        if dz and not dx and not dy:
+            # Zだけ動かすときは、Z専用の速度を使う（未入力・不正ならXY速度）
+            try:
+                speed = int(float(self.jog_speed_z.get()))
+            except (ValueError, AttributeError):
+                pass
         axis = ''
         if dx:
             axis += f' X{dx * step:.3f}'
@@ -1822,7 +1845,7 @@ class PlasmaCamApp:
             axis += f' Y{dy * step:.3f}'
         if dz:
             try:
-                z_step = float(self.jog_step_z.get())
+                z_step = float(self.jog_step_z_big.get() if zbig else self.jog_step_z.get())
             except (ValueError, AttributeError):
                 z_step = step
             axis += f' Z{dz * z_step:.3f}'
