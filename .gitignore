@@ -11,3 +11,6 @@ dist/
 build/
 *.spec
 .claude/
+
+# GRBL設定のバックアップ（Wi-Fiパスワードを含むためgit管理しない）
+grbl_backup.json
