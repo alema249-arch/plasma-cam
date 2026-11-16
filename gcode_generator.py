@@ -82,11 +82,11 @@ def _common_settings(settings):
         'first_fire_sec':   float(settings.get('first_fire_sec', 0.0)),
         # A軸をX軸に連動させる場合、円弧は直線近似に強制変換する必要がある
         'force_arc_as_lines': _parse_bool(settings.get('sync_a_to_x', False)),
-        # コーナー減速（厚板用）。corner_speed が0なら無効。
         # 切る向き。'ccw'=反時計回り / 'cw'=時計回り / 'asis'=そのまま
         'hole_dir':         str(settings.get('hole_direction', 'asis')),
         'outer_dir':        str(settings.get('outer_direction', 'asis')),
-        'corner_speed':     float(settings.get('corner_speed', 0.0)),
+        # コーナー減速（厚板用）。通常のカット速度に対する割合(%)。0なら無効。
+        'corner_percent':   float(settings.get('corner_percent', 0.0)),
         'corner_angle':     float(settings.get('corner_angle', 30.0)),
         'corner_dist':      float(settings.get('corner_dist', 3.0)),
         'corner_small_r':   float(settings.get('corner_small_r', 0.0)),
@@ -352,7 +352,7 @@ def generate_from_plan(plan: list, settings: dict) -> str:
 # 出来上がったGコードの切断区間（M3〜M5）だけを後から走査し、
 #   ① 向きが corner_angle 度以上変わる「角」の前後 corner_dist mm
 #   ② 半径が corner_small_r 以下の小さい円弧（小径の穴など）
-# の速度だけを corner_speed に落とす。直線の途中で速度が切り替わるよう、
+# の速度だけを通常のカット速度の corner_percent % に落とす。直線の途中で速度が切り替わるよう、
 # 必要ならG1を分割する（円弧は分割せず、まるごと減速する）。
 
 _WORD_RE = re.compile(r'([XYIJF])(-?\d+(?:\.\d+)?)')
@@ -371,10 +371,11 @@ def _parse_cut_move(line):
 
 
 def _apply_corner_slowdown(lines, p):
-    speed = p.get('corner_speed', 0.0)
+    percent = p.get('corner_percent', 0.0)
     fr = p.get('fr', 0)
-    if speed <= 0 or speed >= fr:
+    if percent <= 0 or percent >= 100:
         return lines
+    speed = fr * percent / 100.0
     angle_th = p.get('corner_angle', 30.0)
     dist = max(p.get('corner_dist', 3.0), 0.0)
     small_r = p.get('corner_small_r', 0.0)

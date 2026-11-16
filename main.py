@@ -849,15 +849,16 @@ class PlasmaCamApp:
         # ---- コーナー減速（厚板用） ----
         cnf = ttk.LabelFrame(parent, text='コーナー減速（厚板用）')
         cnf.pack(fill=tk.X, padx=5, pady=(0, 1))
-        self.corner_speed   = tk.StringVar(value=s.get('corner_speed',   '0'))
+        self.corner_percent = tk.StringVar(value=s.get('corner_percent', '60'))
         self.corner_angle   = tk.StringVar(value=s.get('corner_angle',   '30'))
         self.corner_dist    = tk.StringVar(value=s.get('corner_dist',    '3'))
         self.corner_small_r = tk.StringVar(value=s.get('corner_small_r', '0'))
-        g(cnf, 'コーナー速度(mm/min)', self.corner_speed,   0, 0)
+        g(cnf, 'コーナー速度(通常の%)', self.corner_percent, 0, 0)
         g(cnf, '減速する角度(°)',      self.corner_angle,   0, 1)
         g(cnf, '減速距離(mm)',         self.corner_dist,    1, 0)
         g(cnf, '小円弧の半径≦(mm)',    self.corner_small_r, 1, 1)
-        ttk.Label(cnf, text='※ コーナー速度0で無効。角の前後の減速距離だけ遅くなる。'
+        ttk.Label(cnf, text='※ コーナー速度は通常のカット速度に対する割合（60=通常の60%）。0で無効。'
+                            '角の前後の減速距離だけ遅くなる。'
                             '小円弧半径は0で無効（小さい穴もまるごと減速）',
                   font=('', 7), foreground='#777',
                   wraplength=260, justify=tk.LEFT).grid(
@@ -1023,7 +1024,7 @@ class PlasmaCamApp:
         else:
             speed = val   # 旧形式（速度のみの文字列）との互換
             pierce = None
-        corner = val.get('corner_speed') if isinstance(val, dict) else None
+        corner = val.get('corner_percent') if isinstance(val, dict) else None
         pierce_z = val.get('pierce_z_height') if isinstance(val, dict) else None
         if speed:
             self.feed_rate.set(speed)
@@ -1032,8 +1033,8 @@ class PlasmaCamApp:
             self.pierce_delay.set(pierce)
             msg += f'・ピアス待機 {pierce}秒'
         if corner is not None:
-            self.corner_speed.set(corner)
-            msg += f'・コーナー速度 {corner} mm/min'
+            self.corner_percent.set(corner)
+            msg += f'・コーナー速度 通常の{corner}%'
         if pierce_z is not None:
             self.pierce_z_height.set(pierce_z)
             msg += f'・ピアスZ上昇 {pierce_z}mm'
@@ -1058,7 +1059,7 @@ class PlasmaCamApp:
         except ValueError:
             messagebox.showwarning('警告', 'ピアス待機時間が数値ではありません')
             return
-        corner = self.corner_speed.get().strip()
+        corner = self.corner_percent.get().strip()
         try:
             float(corner)
         except ValueError:
@@ -1071,13 +1072,13 @@ class PlasmaCamApp:
             messagebox.showwarning('警告', 'ピアスZ上昇が数値ではありません')
             return
         self._thickness_speeds[key] = {'speed': speed, 'pierce_delay': pierce,
-                                       'corner_speed': corner,
+                                       'corner_percent': corner,
                                        'pierce_z_height': pierce_z}
         self._save_settings_quiet()
         self._refresh_thickness_list(select=key)
         self._log(f'💾 板厚 {key}mm = カット速度 {speed} mm/min・'
                   f'ピアス待機 {pierce}秒・ピアスZ上昇 {pierce_z}mm・'
-                  f'コーナー速度 {corner} mm/min を登録しました', 'info')
+                  f'コーナー速度 通常の{corner}% を登録しました', 'info')
 
     def _delete_thickness(self):
         t = self._thickness_var.get().strip()
@@ -2722,8 +2723,8 @@ class PlasmaCamApp:
             # 切る向き: 'asis'(そのまま) / 'ccw'(反時計回り) / 'cw'(時計回り)
             'hole_direction':   self._dir_key(self.hole_dir_var.get()),
             'outer_direction':  self._dir_key(self.outer_dir_var.get()),
-            # コーナー減速（厚板用）。corner_speed 0で無効
-            'corner_speed':     float(self.corner_speed.get()),
+            # コーナー減速（厚板用）。通常速度に対する%。0で無効
+            'corner_percent':   float(self.corner_percent.get()),
             'corner_angle':     float(self.corner_angle.get()),
             'corner_dist':      float(self.corner_dist.get()),
             'corner_small_r':   float(self.corner_small_r.get()),
