@@ -82,6 +82,10 @@ def _common_settings(settings):
         'first_fire_sec':   float(settings.get('first_fire_sec', 0.0)),
         # A軸をX軸に連動させる場合、円弧は直線近似に強制変換する必要がある
         'force_arc_as_lines': _parse_bool(settings.get('sync_a_to_x', False)),
+        # リードイン種別。'arc' のとき、円（円に近い輪郭）は円弧リードイン＋重ね切りにする
+        'lead_in_type':     str(settings.get('lead_in_type', 'line')),
+        # 円の重ね切り長さ(mm)。始点を一周して越えたあと、さらに円周に沿って切る長さ。0で無効
+        'circle_overcut':   float(settings.get('circle_overcut', 3.0)),
         # 切る向き。'ccw'=反時計回り / 'cw'=時計回り / 'asis'=そのまま
         'hole_dir':         str(settings.get('hole_direction', 'asis')),
         'outer_dir':        str(settings.get('outer_direction', 'asis')),
@@ -180,7 +184,13 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
             lines.append(f'; --- Path {path_global_idx+1}  {ptype} ---')
             path_global_idx += 1
 
-            if kerf_width > 0 and _path_all_arcs(path):
+            circle_plan = _try_circle_plan(
+                path, is_inner, 'inside' if is_inner else 'outside', p)
+            if circle_plan:
+                # 円: 円弧リードイン → 一周 → 始点を越えて重ね切り
+                _write_circle_path(lines, circle_plan, fr, pierce_delay,
+                                   px, py, pierce_z_height)
+            elif kerf_width > 0 and _path_all_arcs(path):
                 # アーク専用: 半径を解析的に補正 → G2/G3 で滑らか
                 kd = _arc_kerf_delta(kerf_width, is_inner)
                 lead_start = _calc_lead_start_arc_kerf(
@@ -291,7 +301,13 @@ def generate_from_plan(plan: list, settings: dict) -> str:
         ptype = '穴' if is_inner else '外形'
         lines.append(f'; --- Path {i+1}  {ptype}  リードイン:{leadin} ---')
 
-        if kerf_width > 0 and _path_all_arcs(path):
+        circle_plan = _try_circle_plan(path, is_inner, leadin, p)
+        if circle_plan:
+            # 円: 円弧リードイン → 一周 → 始点を越えて重ね切り
+            prev_end = _write_circle_path(lines, circle_plan, fr, this_pierce,
+                                          px, py, pierce_z_height,
+                                          cool_prev_end=prev_end, cool_sec=cool_sec)
+        elif kerf_width > 0 and _path_all_arcs(path):
             # アーク専用: 半径を解析的に補正 → G2/G3 で滑らか
             kd = _arc_kerf_delta(kerf_width, is_inner)
             lead_start = _calc_lead_start_arc_kerf(
@@ -380,6 +396,8 @@ def _apply_corner_slowdown(lines, p):
     dist = max(p.get('corner_dist', 3.0), 0.0)
     small_r = p.get('corner_small_r', 0.0)
     slow_f = int(round(speed))
+    # 丸まった角（半径=カーフ/2の円弧）の長さを十分含む範囲
+    window = max(1.0, p.get('kerf_width', 0.0))
 
     result = []
     buf = None          # 切断中(M3〜M5)の行。None なら切断外
@@ -399,7 +417,7 @@ def _apply_corner_slowdown(lines, p):
                         pos = (vals['X'], vals['Y'])
             continue
         if s == 'M5':
-            moves, pos = _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f)
+            moves, pos = _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f, window)
             result.extend(moves)
             result.append(line)
             buf = None
@@ -410,7 +428,7 @@ def _apply_corner_slowdown(lines, p):
     return result
 
 
-def _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f):
+def _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f, window=1.0):
     """1回の切断区間(M3〜M5)の行を処理し、(出力行リスト, 終了位置)を返す。"""
     items = []
     cur = pos
@@ -465,20 +483,48 @@ def _slow_cut_run(buf, pos, angle_th, dist, small_r, slow_f):
         if m['type'] != 'G1' and small_r > 0 and m['r'] <= small_r:
             m['whole'] = True
 
-    prev = None
-    for m in moves:
-        if m['len'] < 1e-9:
+    # 各つなぎ目の曲がり角（符号付き）と、パス上の位置を求める
+    seq = [m for m in moves if m['len'] >= 1e-9]
+    junctions = []      # (つなぎ目の直後の線分の番号, 曲がり角°, 位置mm)
+    pos_s = 0.0
+    for i in range(1, len(seq)):
+        pos_s += seq[i - 1]['len']
+        t0, t1 = tangent(seq[i - 1], True), tangent(seq[i], False)
+        n0, n1 = math.hypot(*t0), math.hypot(*t1)
+        turn = 0.0
+        if n0 > 1e-9 and n1 > 1e-9:
+            cross = t0[0] * t1[1] - t0[1] * t1[0]
+            dot = t0[0] * t1[0] + t0[1] * t1[1]
+            turn = math.degrees(math.atan2(cross, dot))
+        junctions.append((i, turn, pos_s))
+
+    # カーフ補正で外形の角が丸まると、1か所の曲がりは小さい折れ線の連続になる。
+    # 1か所ずつでは angle_th に届かないため、window mm以内の曲がりを合計して判定する。
+    j = 0
+    while j < len(junctions):
+        total = 0.0
+        hit = None
+        for k in range(j, len(junctions)):
+            if junctions[k][2] - junctions[j][2] > window + 1e-9:
+                break
+            total += junctions[k][1]
+            if abs(total) >= angle_th:
+                hit = k
+                break
+        if hit is None:
+            j += 1
             continue
-        if prev is not None:
-            t0, t1 = tangent(prev, True), tangent(m, False)
-            n0, n1 = math.hypot(*t0), math.hypot(*t1)
-            if n0 > 1e-9 and n1 > 1e-9:
-                cross = t0[0] * t1[1] - t0[1] * t1[0]
-                dot = t0[0] * t1[0] + t0[1] * t1[1]
-                if abs(math.degrees(math.atan2(cross, dot))) >= angle_th:
-                    mark(prev, True)
-                    mark(m, False)
-        prev = m
+        # 同じ向きに曲がり続けている間は、丸みの最後まで角の範囲に含める
+        while (hit + 1 < len(junctions)
+               and junctions[hit + 1][2] - junctions[j][2] <= window + 1e-9
+               and junctions[hit + 1][1] * total > 0):
+            hit += 1
+        first, last = junctions[j][0], junctions[hit][0]
+        mark(seq[first - 1], True)
+        mark(seq[last], False)
+        for idx in range(first, last):      # 角の途中の短い線分はまるごと減速
+            seq[idx]['whole'] = True
+        j = hit + 1
 
     out = []
     for it in items:
@@ -745,6 +791,129 @@ def _calc_lead_start(path, offset_pts, is_inner, lead_len, ox, oy):
         return (sx + ox, sy + oy)
     nx, ny = -dx / d * lead_len, -dy / d * lead_len
     return (sx + nx + ox, sy + ny + oy)
+
+
+# ======================================================================
+# 円の切り抜き: 円弧リードイン＋重ね切り
+# ======================================================================
+
+def _detect_circle(path):
+    """閉じた輪郭が円（または円に近い多角形）なら
+    (中心x, 中心y, 半径, 反時計回りか, 始点の角度[度]) を返す。円でなければ None。
+    最小二乗で円を当てはめ、全点のズレと面積の両方が小さいときだけ円とみなす
+    （D字形など円弧＋弦の形は面積が合わないので除外される）。"""
+    if not path.closed or not path.segments:
+        return None
+    pts = path.get_display_points()
+    if len(pts) < 12:
+        return None
+    try:
+        import numpy as np
+        arr = np.array(pts, dtype=float)
+        if math.hypot(*(arr[0] - arr[-1])) < 1e-9:
+            arr = arr[:-1]
+        a = np.column_stack([2 * arr[:, 0], 2 * arr[:, 1], np.ones(len(arr))])
+        b = arr[:, 0] ** 2 + arr[:, 1] ** 2
+        (cx, cy, c), *_ = np.linalg.lstsq(a, b, rcond=None)
+        r2 = c + cx * cx + cy * cy
+        if r2 <= 0:
+            return None
+        r = math.sqrt(r2)
+        dev = np.abs(np.hypot(arr[:, 0] - cx, arr[:, 1] - cy) - r).max()
+    except Exception:
+        return None
+    if r < 0.5 or dev > 0.01 * r + 0.02:
+        return None
+    area = signed_area(pts)
+    if not (0.9 <= abs(area) / (math.pi * r * r) <= 1.05):
+        return None
+    sx, sy = path.segments[0].start
+    th0 = math.degrees(math.atan2(sy - cy, sx - cx))
+    return (float(cx), float(cy), r, area > 0, th0)
+
+
+def _circle_cut_plan(circ, side, kerf_delta, lead_len, overcut):
+    """円の切り方を円弧の並びで作る。
+    side: 'inside'=円の内側（捨て材）から入る / 'outside'=円の外側から入る
+    戻り値: {'pierce': ピアス位置(x,y), 'segs': [(cx,cy,r,開始角,終了角,反時計か), ...]}
+    ・リードインは接線でつながる1/4円弧（半径=lead_len）
+      内側: 本体と同じ回りで内側に収まる円弧（半径は円の半分まで）
+      外側: 逆回りの外側の円弧（S字で本体につながる）
+    ・本体は半周×2で一周し、始点を越えたあと overcut(mm) ぶん円周に沿って重ね切り"""
+    cx, cy, r, ccw, th0 = circ
+    rc = r + kerf_delta
+    if rc <= 0.05:
+        return None
+    s = 1 if ccw else -1
+    t0 = math.radians(th0)
+    ux, uy = math.cos(t0), math.sin(t0)        # 中心から始点へ向かう向き
+    sx, sy = cx + rc * ux, cy + rc * uy
+    pierce = (sx, sy)
+    segs = []
+
+    if lead_len > 0:
+        if side == 'inside':
+            a = min(lead_len, rc * 0.5)
+            lcx, lcy = sx - ux * a, sy - uy * a
+            ls, phi_s = s, th0
+        else:
+            a = lead_len
+            lcx, lcy = sx + ux * a, sy + uy * a
+            ls, phi_s = -s, th0 + 180.0
+        phi_p = phi_s - 90.0 * ls               # 1/4円弧の手前側の端がピアス位置
+        segs.append((lcx, lcy, a, phi_p, phi_s, ls > 0))
+        pierce = (lcx + a * math.cos(math.radians(phi_p)),
+                  lcy + a * math.sin(math.radians(phi_p)))
+
+    # 半周ずつに分ける（G2/G3は始点と終点が同じだと全周か0周か曖昧になるため）
+    segs.append((cx, cy, rc, th0, th0 + s * 180.0, ccw))
+    segs.append((cx, cy, rc, th0 + s * 180.0, th0 + s * 360.0, ccw))
+    if overcut > 0:
+        ang = min(math.degrees(overcut / rc), 180.0)
+        segs.append((cx, cy, rc, th0 + s * 360.0, th0 + s * (360.0 + ang), ccw))
+    return {'pierce': pierce, 'segs': segs}
+
+
+def _try_circle_plan(path, is_inner, side, p):
+    """設定が円弧リードインで、かつパスが円なら円の切り方を返す。それ以外は None。"""
+    if p.get('lead_in_type', 'line') != 'arc':
+        return None
+    circ = _detect_circle(path)
+    if circ is None:
+        return None
+    kerf = p.get('kerf_width', 0.0)
+    kd = _arc_kerf_delta(kerf, is_inner) if kerf > 0 else 0.0
+    return _circle_cut_plan(circ, side, kd, p.get('lead_in_length', 0.0),
+                            p.get('circle_overcut', 0.0))
+
+
+def circle_plan_points(plan, step_deg=3.0):
+    """円の切り方（_circle_cut_plan の結果）を点列にする（プレビュー用）。
+    先頭がピアス位置。"""
+    pts = [plan['pierce']]
+    for cx, cy, r, sa, ea, _ccw in plan['segs']:
+        n = max(2, int(math.ceil(abs(ea - sa) / step_deg)))
+        for i in range(1, n + 1):
+            t = math.radians(sa + (ea - sa) * i / n)
+            pts.append((cx + r * math.cos(t), cy + r * math.sin(t)))
+    return pts
+
+
+def _write_circle_path(lines, plan, fr, pierce, px, py, pierce_z=0.0,
+                       cool_prev_end=None, cool_sec=0.0):
+    """円の切り方をGコードにする。戻り値は切り終わりの位置。"""
+    tx = round(px(plan['pierce'][0]), 3)
+    ty = round(py(plan['pierce'][1]), 3)
+    lines.append(f'G0 X{tx:.3f} Y{ty:.3f}')
+    _emit_cool_dwell(lines, cool_prev_end, (tx, ty), cool_sec)
+    lines.append(TORCH_ON)
+    lines.append(f'G4 P{pierce:.3f}')
+    if pierce_z > 0:
+        _z_down(lines, pierce_z)
+    cur = (tx, ty)
+    for cx, cy, r, sa, ea, ccw in plan['segs']:
+        cur = _emit_arc_segment(lines, cur, cx, cy, r, sa, ea, ccw, fr, px, py)
+    return cur
 
 
 def _path_all_arcs(path) -> bool:

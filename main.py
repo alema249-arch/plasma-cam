@@ -786,6 +786,7 @@ class PlasmaCamApp:
         self.home_z_clearance = tk.StringVar(value=s.get('home_z_clearance', '10.0'))
         self.cool_total_sec_var = tk.StringVar(value=s.get('cool_total_sec', '3.0'))
         self.first_fire_sec     = tk.StringVar(value=s.get('first_fire_sec', '3.5'))
+        self.circle_overcut     = tk.StringVar(value=s.get('circle_overcut', '3.0'))
 
         g(sf, 'カット速度(mm/min)',  self.feed_rate,       0, 0)
         g(sf, 'カーフ幅(mm)',        self.kerf_width,      0, 1)
@@ -834,15 +835,21 @@ class PlasmaCamApp:
         z_note = ttk.Label(sf,
             text='※ ピアス時: 上昇→待機→切断高さへ戻る（0で無効）',
             font=('', 7), foreground='#777', wraplength=250, justify=tk.LEFT)
-        z_note.grid(row=7, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 0))
+        z_note.grid(row=8, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 0))
         t_note = ttk.Label(sf,
             text='※ 次発火間隔=次の発火までの最短秒 / 初回発火待ち=初回着火の待ち',
             font=('', 7), foreground='#777', wraplength=260, justify=tk.LEFT)
-        t_note.grid(row=8, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
+        t_note.grid(row=9, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
+
+        # 円の重ね切り（リードインが「円弧」のとき、円に対してだけ働く）
+        g(sf, '円の重ね切り(mm)', self.circle_overcut, 7, 0)
+        ttk.Label(sf, text='※ リードイン「円弧」選択時、円は円弧で入り、始点を越えてこの長さだけ余分に切る（0で無効）',
+                  font=('', 7), foreground='#777', wraplength=260, justify=tk.LEFT
+                  ).grid(row=10, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
 
         # 設定保存ボタン
         save_row = ttk.Frame(sf)
-        save_row.grid(row=9, column=0, columnspan=4, sticky='ew', padx=4, pady=(0, 1))
+        save_row.grid(row=11, column=0, columnspan=4, sticky='ew', padx=4, pady=(0, 1))
         ttk.Button(save_row, text='💾 設定を保存',
                    command=self._save_settings_now).pack(fill=tk.X)
 
@@ -2720,6 +2727,8 @@ class PlasmaCamApp:
             'cool_total_sec':   float(self.cool_total_sec_var.get()),
             # 初回発火の待ち(秒)。最初の穴だけ着火に要する時間を確保。0で無効
             'first_fire_sec':   float(self.first_fire_sec.get()),
+            # 円の重ね切り長さ(mm)。リードイン「円弧」のとき円だけに働く。0で無効
+            'circle_overcut':   float(self.circle_overcut.get()),
             # 切る向き: 'asis'(そのまま) / 'ccw'(反時計回り) / 'cw'(時計回り)
             'hole_direction':   self._dir_key(self.hole_dir_var.get()),
             'outer_direction':  self._dir_key(self.outer_dir_var.get()),
@@ -2818,7 +2827,8 @@ class PlasmaCamApp:
         アーク（R部）を正確に補間する。リードインも含む。"""
         from kerf_offset import compute_offset_points
         from gcode_generator import (_calc_lead_start_dir, _common_settings,
-                                     _want_ccw, _orient_path, _orient_pts)
+                                     _want_ccw, _orient_path, _orient_pts,
+                                     _try_circle_plan, circle_plan_points)
         try:
             kerf       = float(self.kerf_width.get())
             lead_in    = float(self.lead_in_length.get())
@@ -2838,6 +2848,16 @@ class PlasmaCamApp:
             path     = _orient_path(item['path'], want_ccw)
             ox = entry.get('offset_x', 0.0)
             oy = entry.get('offset_y', 0.0)
+
+            # 円（リードイン「円弧」時）: 円弧で入って一周し、重ね切りまで再現
+            circle_plan = _try_circle_plan(path, is_inner, leadin, gp)
+            if circle_plan:
+                cpts = [(x + ox, y + oy) for x, y in circle_plan_points(circle_plan)]
+                moves.append({'x': cpts[0][0], 'y': cpts[0][1],
+                              'rapid': True, 'torch': False})
+                for x, y in cpts[1:]:
+                    moves.append({'x': x, 'y': y, 'rapid': False, 'torch': True})
+                continue
 
             # カーフ補正ありでも弧を保持するため高解像度で点列を取得
             off_pts_raw = None
