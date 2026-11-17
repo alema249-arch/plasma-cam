@@ -145,6 +145,8 @@ class PlasmaCamApp:
         cf = ttk.LabelFrame(h_pane, text='マシンビュー')
         h_pane.add(cf, minsize=380, stretch='always')
 
+        self._build_dxf_file_panel(cf)
+
         # キャンバス上部ツールバー
         canvas_tb = tk.Frame(cf, bg='#f0f0f0')
         canvas_tb.pack(fill=tk.X)
@@ -344,6 +346,28 @@ class PlasmaCamApp:
         self.root.bind('<Delete>', lambda e: self._soft_reset())
         self.root.bind('<Escape>', lambda e: self._soft_reset())
 
+    # ------------------------------------------------------------------ DXF file panel (machine view)
+    def _build_dxf_file_panel(self, parent):
+        ff = ttk.LabelFrame(parent, text='DXFファイル')
+        ff.pack(fill=tk.X, padx=4, pady=(0, 2))
+
+        list_frame = ttk.Frame(ff)
+        list_frame.pack(fill=tk.X, padx=5, pady=(1, 0))
+        self.file_listbox = tk.Listbox(list_frame, height=2, selectmode=tk.SINGLE, font=('', 9))
+        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.file_listbox.yview)
+        self.file_listbox.config(yscrollcommand=sb.set)
+        self.file_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.file_listbox.bind('<<ListboxSelect>>', self._on_file_select)
+
+        btn_row = ttk.Frame(ff)
+        btn_row.pack(fill=tk.X, padx=5, pady=1)
+        ttk.Button(btn_row, text='DXF追加', command=self.open_dxf).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
+        ttk.Button(btn_row, text='削除',    command=self._delete_selected_file).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
+
+        self.info_label = ttk.Label(ff, text='未選択', font=('', 8))
+        self.info_label.pack(padx=5, pady=(0,1))
+
     # ------------------------------------------------------------------ canvas
     def _init_canvas(self):
         self.ax.clear()
@@ -527,6 +551,25 @@ class PlasmaCamApp:
         star.set_ydata([origin[1]])
         txt.xy = (origin[0], origin[1])
 
+    def _balanced_limits(self, xmin, xmax, ymin, ymax,
+                          pad_frac=0.6, min_pad=30, min_aspect=1.0):
+        """余白込みのxlim/ylimを計算する。
+        縦横比が偏平（横に細長い/縦に細長い）図形でも、表示枠の縦横比が
+        min_aspect を下回らないよう余白を足し、見えにくくなるのを防ぐ
+        （アスペクト比固定のため、偏平な枠はキャンバス内で極端に薄く描画されてしまう）。
+        """
+        w = xmax - xmin
+        h = ymax - ymin
+        padx = max(w * pad_frac, min_pad)
+        pady = max(h * pad_frac, min_pad)
+        total_w = w + 2 * padx
+        total_h = h + 2 * pady
+        if total_h < total_w * min_aspect:
+            pady = (total_w * min_aspect - h) / 2
+        elif total_w < total_h * min_aspect:
+            padx = (total_h * min_aspect - w) / 2
+        return xmin - padx, xmax + padx, ymin - pady, ymax + pady
+
     def highlight_path(self, entry, path_idx):
         """指定パスをハイライト表示してキャンバスを中央寄せ"""
         if entry is None or path_idx is None:
@@ -569,10 +612,9 @@ class PlasmaCamApp:
         # キャンバスをそのパスに中央寄せ（ズーム付き）
         xmin, xmax = min(xs), max(xs)
         ymin, ymax = min(ys), max(ys)
-        padx = max((xmax - xmin) * 0.6, 30)
-        pady = max((ymax - ymin) * 0.6, 30)
-        self.ax.set_xlim(xmin - padx, xmax + padx)
-        self.ax.set_ylim(ymin - pady, ymax + pady)
+        x0, x1, y0, y1 = self._balanced_limits(xmin, xmax, ymin, ymax)
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
 
         self.canvas_widget.draw_idle()
 
@@ -740,10 +782,10 @@ class PlasmaCamApp:
             return
         xmin, xmax = min(all_xs), max(all_xs)
         ymin, ymax = min(all_ys), max(all_ys)
-        mx = max((xmax - xmin) * 0.15, 30)
-        my = max((ymax - ymin) * 0.15, 30)
-        self.ax.set_xlim(xmin - mx, xmax + mx)
-        self.ax.set_ylim(ymin - my, ymax + my)
+        x0, x1, y0, y1 = self._balanced_limits(
+            xmin, xmax, ymin, ymax, pad_frac=0.15, min_aspect=0.7)
+        self.ax.set_xlim(x0, x1)
+        self.ax.set_ylim(y0, y1)
         self.canvas_widget.draw_idle()
 
     def _reset_view(self):
@@ -899,27 +941,6 @@ class PlasmaCamApp:
         self.hot_start_distance = tk.StringVar(value='0')
         self.hot_start_time     = tk.StringVar(value='0')
         self.rapid_speed        = tk.StringVar(value='5000')
-
-        # ---- ファイルリスト ----
-        ff = ttk.LabelFrame(parent, text='DXFファイル')
-        ff.pack(fill=tk.X, padx=5, pady=(0, 1))
-
-        list_frame = ttk.Frame(ff)
-        list_frame.pack(fill=tk.X, padx=5, pady=(1, 0))
-        self.file_listbox = tk.Listbox(list_frame, height=2, selectmode=tk.SINGLE, font=('', 9))
-        sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.file_listbox.yview)
-        self.file_listbox.config(yscrollcommand=sb.set)
-        self.file_listbox.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.file_listbox.bind('<<ListboxSelect>>', self._on_file_select)
-
-        btn_row = ttk.Frame(ff)
-        btn_row.pack(fill=tk.X, padx=5, pady=1)
-        ttk.Button(btn_row, text='DXF追加', command=self.open_dxf).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,2))
-        ttk.Button(btn_row, text='削除',    command=self._delete_selected_file).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2,0))
-
-        self.info_label = ttk.Label(ff, text='未選択', font=('', 8))
-        self.info_label.pack(padx=5, pady=(0,1))
 
         # ---- 拡大縮小 ----
         sf = ttk.LabelFrame(parent, text='拡大縮小（選択ファイル・元サイズ比）')
@@ -1451,9 +1472,6 @@ class PlasmaCamApp:
         idx = self._selected_entry_idx()
         if idx is None:
             messagebox.showwarning('警告', 'ファイルを選択してください')
-            return
-        name = self.dxf_entries[idx]['name']
-        if not messagebox.askyesno('確認', f'「{name}」を削除しますか？'):
             return
         self.dxf_entries.pop(idx)
         self._update_file_listbox()
@@ -2150,6 +2168,8 @@ class PlasmaCamApp:
         out = []
         cur_wx, cur_wy = start_x - warp_origin_x, start_y - warp_origin_y
         cur_z = start_z
+        applied_offset = 0.0   # 直前の発火で既にcur_zに加算済みの補正量
+        applied_count = 0
         n = len(lines)
         i = 0
         while i < n:
@@ -2174,13 +2194,26 @@ class PlasmaCamApp:
                 h = self._interpolate_height(machine_x, machine_y)
                 if h is not None:
                     offset = h - base_h
-                    if abs(offset) > 1e-6:
-                        cur_z += offset
+                    # 前回の発火で既に加算済みの補正量を打ち消してから、
+                    # 今回の補正量を加算する（毎回「基準からの差分」に
+                    # なるようにし、発火を重ねるたびに積み上がるのを防ぐ）
+                    delta = offset - applied_offset
+                    if abs(delta) > 1e-6:
+                        cur_z += delta
+                        applied_offset = offset
+                        applied_count += 1
                         out.append('G90')
                         out.append(f'G0 Z{cur_z:.3f}')
+                        self._log(
+                            f'📏 高さ補正: X{machine_x:.1f} Y{machine_y:.1f} '
+                            f'補正{offset:+.3f}mm → Z{cur_z:.3f}', 'info')
 
             out.append(line)
             i += 1
+
+        if applied_count == 0:
+            self._log('📏 高さマップ: 全ての発火位置で補正量が0でした'
+                       '（測定点の高さが基準位置とほぼ同じ）', 'info')
 
         return out
 
@@ -2200,6 +2233,13 @@ class PlasmaCamApp:
             return
         if self.streaming:
             return
+        if not self._thickness_var.get().strip():
+            if not messagebox.askyesno(
+                    '確認',
+                    '板厚が選択されていません。\n'
+                    'カット速度・ピアス待機が板厚に合っていない可能性があります。\n'
+                    'このまま送信しますか？'):
+                return
         try:
             settings = self._get_settings()
         except ValueError:
