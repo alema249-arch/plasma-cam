@@ -9,6 +9,14 @@ import html
 
 # (番号, 項目名, 意味, 正常値, 補足)
 GROUPS = [
+    ('Wi-Fi（基板の無線）', [
+        ('51', 'Wi-Fi(親機) 名前', '基板が出すWi-Fiの名前。iPhoneなどはこれを選んでつなぐ', '—',
+         '基板のアドレスは 192.168.4.1'),
+        ('52', 'Wi-Fi(親機) パスワード', '基板のWi-Fiに入るためのパスワード', '—',
+         '「今の値」欄に出る。紙の取り扱いに注意'),
+        ('53', 'Wi-Fi(子機) 名前', '基板が別のWi-Fiにつなぐときの、相手の名前', '—', ''),
+        ('54', 'Wi-Fi(子機) パスワード', '基板が別のWi-Fiにつなぐときの、相手のパスワード', '—', ''),
+    ]),
     ('ステッピングモーター', [
         ('0', 'パルス幅', 'モーターへ送る1パルスの長さ(マイクロ秒)', '10', ''),
         ('1', '待機時間', '止まってから、モーターの力を抜くまでの時間(ms)。255で常に力を入れたまま',
@@ -96,10 +104,6 @@ GROUPS = [
     ]),
 ]
 
-# 画面や印刷に出さない項目（Wi-Fiの名前・パスワード）
-_HIDDEN = [('54', 'Wi-Fi(STA) パスワード'), ('53', 'Wi-Fi(STA) 名前'),
-           ('52', 'Wi-Fi(AP) パスワード'), ('51', 'Wi-Fi(AP) 名前')]
-
 
 def _same(a, b):
     """'1000' と '1000.000' のような書き方の違いは同じ値として扱う"""
@@ -128,7 +132,7 @@ def _table(groups, current, show_cur):
                 if cv is None:
                     cur_cell = '<td class="num">-</td>'
                 else:
-                    if not _same(cv, normal):
+                    if normal != '—' and not _same(cv, normal):
                         cls = ' class="diff"'
                         diff_count += 1
                     cur_cell = f'<td class="num">{html.escape(cv)}</td>'
@@ -147,7 +151,6 @@ def build_html(current=None):
     current = current or {}
     show_cur = bool(current)
     table_html, diff = _table(GROUPS, current, show_cur)
-    hidden = '、'.join(f'${k}({n})' for k, n in _HIDDEN)
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     summary = ''
     if show_cur:
@@ -177,7 +180,7 @@ def build_html(current=None):
 <div id="wrap">
 <h1>GRBL設定一覧（正常値と意味）</h1>{summary}
 <p>作成: {now}　／　機種: MKS DLC32 MAX（plasma-cam用）　／　正常値は実機の$$（Z速度を下げた後の設定）　／　
-B・C軸は未使用のため省略　／　パスワード等を含む項目は印刷していません: {html.escape(hidden)}</p>
+B・C軸は未使用のため省略　／　Wi-Fiのパスワードを含みます（紙の取り扱いに注意）</p>
 {table_html}
 </div>
 <script>

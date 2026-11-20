@@ -56,6 +56,8 @@ class PlasmaCamApp:
         self._tx_queue = queue.Queue()   # GUIスレッドはここに積むだけ
         self._grbl_settings = {}         # 直近に読んだGRBL設定 {'0':'10', ...}
         self._settings_capture = False   # True中は $N=値 行をログに出さず溜めるだけ
+        self._dump_lines = []            # $$の表示用に溜めた (番号, 行)。番号順に並べて出す
+        self._dump_lock = threading.Lock()
         self.cut_from_current_pos = tk.BooleanVar(value=True)   # 現在位置を起点に切断（既定ON）
         self.cut_origin_corner = tk.StringVar(value='右上')      # 起点にする図形の角
 
@@ -1759,12 +1761,15 @@ class PlasmaCamApp:
             self._parse_position(line)
             self._parse_grbl_state(line)
         elif line.lower().startswith('ok'):
+            self._flush_settings_dump()   # $$の一覧は、okの前に番号順で出す
             self._log_terminal('  ok', 'ok')
         elif line.lower().startswith('error'):
+            self._flush_settings_dump()
             code = line.split(':')[1].strip() if ':' in line else '?'
             desc = self._grbl_error_desc(code)
             self._log_terminal(f'  ⚠ {line}  ({desc})', 'error')
         elif 'ALARM' in line.upper():
+            self._flush_settings_dump()
             self._log_terminal(f'  🔴 {line}', 'alarm')
         elif re.match(r'^\$\d+=', line):
             # GRBL設定行（$N=値）。常にdictへ記録。取り込み中はログに出さない
@@ -1772,9 +1777,23 @@ class PlasmaCamApp:
             if m:
                 self._grbl_settings[m.group(1)] = m.group(2).strip()
             if not self._settings_capture:
-                self._log_terminal(f'  {line}')
+                # 基板は$54,$53,…のように番号順でなく返すので、溜めてから番号順に出す
+                with self._dump_lock:
+                    first = not self._dump_lines
+                    self._dump_lines.append((int(m.group(1)) if m else 0, line))
+                if first:
+                    # okが来なかった場合の保険。1.5秒後に溜めた分を出す
+                    self.root.after(0, lambda: self.root.after(1500, self._flush_settings_dump))
         elif line:
+            self._flush_settings_dump()
             self._log_terminal(f'  {line}')
+
+    def _flush_settings_dump(self):
+        """溜めておいた $N=値 の行を、番号の小さい順に並べてコンソールへ出す"""
+        with self._dump_lock:
+            lines, self._dump_lines = self._dump_lines, []
+        for _, text in sorted(lines, key=lambda t: t[0]):
+            self._log_terminal(f'  {text}')
 
     def _parse_grbl_state(self, resp):
         m = re.match(r'<([^:|>]+)', resp)
