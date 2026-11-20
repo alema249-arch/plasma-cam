@@ -195,10 +195,13 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
                 kd = _arc_kerf_delta(kerf_width, is_inner)
                 lead_start = _calc_lead_start_arc_kerf(
                     path, kd, is_inner, lead_in_length, ox, oy)
+                side = 'inside' if is_inner else 'outside'
                 _write_arc_kerf_path(lines, path, fr, pierce_delay,
                                      lead_in_length, lead_out_length,
                                      is_inner, px, py, lead_start,
-                                     pierce_z_height, kd)
+                                     pierce_z_height, kd,
+                                     lead_arc=make_lead_arc(path, None, side, p, kd),
+                                     overcut=p['circle_overcut'])
             else:
                 offset_pts = None
                 if kerf_width > 0 and path.closed:
@@ -206,16 +209,21 @@ def generate_gcode(dxf_entries: list, settings: dict) -> str:
                         compute_offset_points(path, kerf_width, is_inner=is_inner),
                         want_ccw)
                 lead_start = _calc_lead_start(path, offset_pts, is_inner, lead_in_length, ox, oy)
+                side = 'inside' if is_inner else 'outside'
+                lead_arc = make_lead_arc(path, offset_pts, side, p)
+                ovc = p['circle_overcut'] if path.closed else 0.0
                 if offset_pts and len(offset_pts) >= 2:
                     _write_offset_path(lines, offset_pts, fr, pierce_delay,
                                        lead_in_length, lead_out_length,
                                        is_inner, px, py, lead_start,
-                                       pierce_z_height, cut_z_height)
+                                       pierce_z_height, cut_z_height,
+                                       lead_arc=lead_arc, overcut=ovc)
                 else:
                     _write_original_path(lines, path, fr, pierce_delay,
                                          lead_in_length, lead_out_length,
                                          is_inner, px, py, lead_start,
-                                         pierce_z_height, cut_z_height)
+                                         pierce_z_height, cut_z_height,
+                                         lead_arc=lead_arc, overcut=ovc)
 
             lines.append('M5')
             if use_z:
@@ -316,7 +324,9 @@ def generate_from_plan(plan: list, settings: dict) -> str:
                                  lead_in_length, lead_out_length,
                                  is_inner, px, py, lead_start,
                                  pierce_z_height, kd,
-                                 cool_prev_end=prev_end, cool_sec=cool_sec)
+                                 cool_prev_end=prev_end, cool_sec=cool_sec,
+                                 lead_arc=make_lead_arc(path, None, leadin, p, kd),
+                                 overcut=p['circle_overcut'])
         else:
             offset_pts = None
             if kerf_width > 0 and path.closed:
@@ -325,18 +335,22 @@ def generate_from_plan(plan: list, settings: dict) -> str:
                     want_ccw)
             lead_start = _calc_lead_start_dir(
                 path, offset_pts, leadin, lead_in_length, ox, oy)
+            lead_arc = make_lead_arc(path, offset_pts, leadin, p)
+            ovc = p['circle_overcut'] if path.closed else 0.0
             if offset_pts and len(offset_pts) >= 2:
                 prev_end = _write_offset_path(lines, offset_pts, fr, this_pierce,
                                    lead_in_length, lead_out_length,
                                    is_inner, px, py, lead_start,
                                    pierce_z_height, cut_z_height,
-                                   cool_prev_end=prev_end, cool_sec=cool_sec)
+                                   cool_prev_end=prev_end, cool_sec=cool_sec,
+                                   lead_arc=lead_arc, overcut=ovc)
             else:
                 prev_end = _write_original_path(lines, path, fr, this_pierce,
                                      lead_in_length, lead_out_length,
                                      is_inner, px, py, lead_start,
                                      pierce_z_height, cut_z_height,
-                                     cool_prev_end=prev_end, cool_sec=cool_sec)
+                                     cool_prev_end=prev_end, cool_sec=cool_sec,
+                                     lead_arc=lead_arc, overcut=ovc)
 
         lines.append('M5')
         if use_z:
@@ -887,6 +901,179 @@ def _try_circle_plan(path, is_inner, side, p):
                             p.get('circle_overcut', 0.0))
 
 
+def _lead_arc_from(S, T, pts, side, a0):
+    """始点S・切る向きT(単位ベクトル)の輪郭に、接線でつながる1/4円弧のリードインを作る。
+    pts: 輪郭の点列（向きの判定と、円弧が輪郭を横切らない確認に使う）
+    side: 'inside'=輪郭の内側(捨て材) / 'outside'=外側 から入る。
+    半径は a0 から始め、輪郭にぶつかるなら半分ずつ小さくする。作れなければ None。"""
+    if a0 <= 0 or len(pts) < 3:
+        return None
+    ccw_contour = signed_area(pts) > 0
+    left = (-T[1], T[0])                        # 切る向きの左側
+    inside_left = ccw_contour                   # 反時計回りなら内側は左
+    want_left = inside_left if side == 'inside' else (not inside_left)
+    n = left if want_left else (-left[0], -left[1])
+    try:
+        from shapely.geometry import LineString
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+    except Exception:
+        return None
+    # 円弧の向き: 中心は n 側。n が切る向きの左なら反時計回り
+    arc_ccw = want_left
+    a = a0
+    for _ in range(4):
+        cx, cy = S[0] + n[0] * a, S[1] + n[1] * a
+        px_, py_ = S[0] + (n[0] - T[0]) * a, S[1] + (n[1] - T[1]) * a   # ピアス位置
+        sa = math.degrees(math.atan2(py_ - cy, px_ - cx))
+        ea = sa + (90.0 if arc_ccw else -90.0)
+        arc = [(cx + a * math.cos(math.radians(sa + (ea - sa) * k / 18)),
+                cy + a * math.sin(math.radians(sa + (ea - sa) * k / 18)))
+               for k in range(0, 17)]           # 終端(始点S)の手前まで確認
+        try:
+            ls = LineString(arc)
+            ok = poly.contains(ls) if side == 'inside' else not poly.intersects(ls)
+        except Exception:
+            ok = False
+        if ok:
+            return {'pierce': (px_, py_), 'cx': cx, 'cy': cy, 'r': a,
+                    'sa': sa, 'ea': ea, 'ccw': arc_ccw}
+        a *= 0.5
+        if a < 0.5:
+            break
+    return None
+
+
+def make_lead_arc(path, off_pts, side, p, kerf_delta=None):
+    """リードイン「円弧」設定のとき、輪郭の始点に接する円弧リードインを返す。
+    off_pts: カーフ補正後の点列（あれば、その始点・向きで作る）
+    kerf_delta: 「アークだけの輪郭に解析的カーフ補正」する場合の半径の増減量
+    設定が円弧でない・開いた輪郭・作れない場合は None（従来の直線リードイン）。"""
+    if p.get('lead_in_type', 'line') != 'arc':
+        return None
+    a0 = p.get('lead_in_length', 0.0)
+    if a0 <= 0 or not path.closed or not path.segments:
+        return None
+    seg0 = path.segments[0]
+    tx, ty = _tangent_at_start(seg0)
+    d = math.hypot(tx, ty)
+    if kerf_delta is not None and seg0.type == 'arc':
+        cx, cy, r, sa, _ea, _ccw = seg0.data
+        r2 = r + kerf_delta
+        if r2 <= 0:
+            return None
+        S = (cx + r2 * math.cos(math.radians(sa)), cy + r2 * math.sin(math.radians(sa)))
+        pts = path.get_display_points()
+    elif off_pts and len(off_pts) >= 3:
+        pts = list(off_pts)
+        S = pts[0]
+        d = 0.0
+        for q in pts[1:]:
+            dx, dy = q[0] - S[0], q[1] - S[1]
+            d = math.hypot(dx, dy)
+            if d > 1e-6:
+                tx, ty = dx, dy
+                break
+    else:
+        S = seg0.start
+        pts = path.get_display_points()
+    if d < 1e-9:
+        return None
+    return _lead_arc_from(S, (tx / d, ty / d), pts, side, a0)
+
+
+def lead_arc_points(la, step_deg=5.0):
+    """リードイン円弧の点列（プレビュー用）。先頭がピアス位置、末尾が輪郭の始点。"""
+    n = max(2, int(math.ceil(abs(la['ea'] - la['sa']) / step_deg)))
+    out = []
+    for i in range(n + 1):
+        t = math.radians(la['sa'] + (la['ea'] - la['sa']) * i / n)
+        out.append((la['cx'] + la['r'] * math.cos(t), la['cy'] + la['r'] * math.sin(t)))
+    return out
+
+
+def _overcut_points(pts, dist):
+    """閉じた点列の始点から、輪郭に沿って dist(mm) 進んだ分の点列を返す（重ね切り用）。"""
+    out = []
+    rem = dist
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 1e-9:
+            continue
+        if rem >= L - 1e-9:
+            out.append((x1, y1))
+            rem -= L
+        else:
+            t = rem / L
+            out.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+            rem = 0.0
+        if rem <= 1e-9:
+            break
+    return out
+
+
+def _emit_overcut_segments(lines, path, cur_pos, overcut, fr, px, py, kd=0.0):
+    """閉じた輪郭を一周し終えたあと、始点を越えて overcut(mm) だけ輪郭に沿って重ねて切る。"""
+    rem = overcut
+    for seg in path.segments:
+        if rem <= 1e-6:
+            break
+        if seg.type == 'line':
+            x0, y0 = seg.start
+            x1, y1 = seg.end
+            L = math.hypot(x1 - x0, y1 - y0)
+            if L < 1e-9:
+                continue
+            if rem >= L:
+                ex, ey = x1, y1
+                rem -= L
+            else:
+                t = rem / L
+                ex, ey = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+                rem = 0.0
+            ex, ey = round(px(ex), 3), round(py(ey), 3)
+            lines.append(f'G1 X{ex:.3f} Y{ey:.3f} F{fr}')
+            cur_pos = (ex, ey)
+        else:
+            cx, cy, r, sa, ea, ccw = seg.data
+            r += kd
+            if r <= 1e-9:
+                continue
+            dth = ((ea - sa) if ccw else (sa - ea)) % 360.0
+            if dth < 1e-9:
+                dth = 360.0
+            L = r * math.radians(dth)
+            if rem >= L:
+                new_ea = ea
+                rem -= L
+            else:
+                ang = math.degrees(rem / r)
+                new_ea = sa + ang if ccw else sa - ang
+                rem = 0.0
+            cur_pos = _emit_arc_segment(lines, cur_pos, cx, cy, r, sa, new_ea,
+                                        ccw, fr, px, py)
+    return cur_pos
+
+
+def _emit_lead_arc_start(lines, la, fr, pierce, px, py, pierce_z,
+                         cool_prev_end, cool_sec):
+    """円弧リードインで切り始める（ピアス位置へ移動→着火→円弧で輪郭の始点へ）。
+    戻り値は輪郭の始点（丸め済み）。"""
+    tx = round(px(la['pierce'][0]), 3)
+    ty = round(py(la['pierce'][1]), 3)
+    lines.append(f'G0 X{tx:.3f} Y{ty:.3f}')
+    _emit_cool_dwell(lines, cool_prev_end, (tx, ty), cool_sec)
+    lines.append(TORCH_ON)
+    lines.append(f'G4 P{pierce:.3f}')
+    if pierce_z > 0:
+        _z_down(lines, pierce_z)
+    return _emit_arc_segment(lines, (tx, ty), la['cx'], la['cy'], la['r'],
+                             la['sa'], la['ea'], la['ccw'], fr, px, py)
+
+
 def circle_plan_points(plan, step_deg=3.0):
     """円の切り方（_circle_cut_plan の結果）を点列にする（プレビュー用）。
     先頭がピアス位置。"""
@@ -1037,7 +1224,8 @@ def _emit_arc_as_lines(lines, cur_x, cur_y, cx, cy, r, sa, ea, ccw, fr,
 
 def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
                           is_inner, px, py, lead_start,
-                          pierce_z=0.0, kerf_delta=0.0, cool_prev_end=None, cool_sec=0.0):
+                          pierce_z=0.0, kerf_delta=0.0, cool_prev_end=None, cool_sec=0.0,
+                          lead_arc=None, overcut=0.0):
     """
     アークパス専用カーフ補正Gコード生成。
     半径を解析的に ±kerf/2 調整して G2/G3 コマンドを出力。
@@ -1056,7 +1244,10 @@ def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
     start_x = cx0 + r_new0 * math.cos(sa0_r)
     start_y = cy0 + r_new0 * math.sin(sa0_r)
 
-    if lead_start is not None:
+    if lead_arc:
+        cur_pos = _emit_lead_arc_start(lines, lead_arc, fr, pierce, px, py,
+                                       pierce_z, cool_prev_end, cool_sec)
+    elif lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
         _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
@@ -1073,7 +1264,8 @@ def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
         if use_z:
             _z_down(lines, pierce_z)
 
-    cur_pos = (round(px(start_x), 3), round(py(start_y), 3))
+    if not lead_arc:
+        cur_pos = (round(px(start_x), 3), round(py(start_y), 3))
 
     # 各アークセグメントを G2/G3 で出力（誤差超過時はG1にフォールバック）
     for seg in path.segments:
@@ -1083,6 +1275,11 @@ def _write_arc_kerf_path(lines, path, fr, pierce, lead_in, lead_out,
             continue
         cur_pos = _emit_arc_segment(lines, cur_pos, cx, cy, r_new, sa, ea,
                                      ccw, fr, px, py)
+
+    # 重ね切り（始点を越えて輪郭に沿って切る）。やったときはリードアウトは付けない
+    if overcut > 0 and path.closed:
+        return _emit_overcut_segments(lines, path, cur_pos, overcut, fr, px, py,
+                                      kerf_delta)
 
     # リードアウト
     if lead_out > 0:
@@ -1131,11 +1328,15 @@ def _z_down(lines, dz):
 
 def _write_offset_path(lines, offset_pts, fr, pierce,
                        lead_in, lead_out, is_inner, px, py, lead_start,
-                       pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0):
+                       pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0,
+                       lead_arc=None, overcut=0.0):
     sx, sy = offset_pts[0]
     use_z = pierce_z > 0
 
-    if lead_start is not None:
+    if lead_arc:
+        _emit_lead_arc_start(lines, lead_arc, fr, pierce, px, py,
+                             pierce_z, cool_prev_end, cool_sec)
+    elif lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
         _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
@@ -1155,6 +1356,14 @@ def _write_offset_path(lines, offset_pts, fr, pierce,
     for pt in offset_pts[1:]:
         lines.append(f'G1 X{px(pt[0]):.3f} Y{py(pt[1]):.3f} F{fr}')
 
+    # 重ね切り（始点を越えて輪郭に沿って切る）。やったときはリードアウトは付けない
+    if overcut > 0:
+        extra = _overcut_points(offset_pts, overcut)
+        for pt in extra:
+            lines.append(f'G1 X{px(pt[0]):.3f} Y{py(pt[1]):.3f} F{fr}')
+        if extra:
+            return (px(extra[-1][0]), py(extra[-1][1]))
+
     # リードアウト
     if lead_out > 0 and len(offset_pts) >= 2:
         dx = offset_pts[-1][0]-offset_pts[-2][0]
@@ -1171,11 +1380,15 @@ def _write_offset_path(lines, offset_pts, fr, pierce,
 
 def _write_original_path(lines, path, fr, pierce,
                          lead_in, lead_out, is_inner, px, py, lead_start,
-                         pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0):
+                         pierce_z=0.0, cut_z=0.0, cool_prev_end=None, cool_sec=0.0,
+                         lead_arc=None, overcut=0.0):
     start = path.segments[0].start
     use_z = pierce_z > 0
 
-    if lead_start is not None:
+    if lead_arc:
+        cur_pos = _emit_lead_arc_start(lines, lead_arc, fr, pierce, px, py,
+                                       pierce_z, cool_prev_end, cool_sec)
+    elif lead_start is not None:
         lines.append(f'G0 X{lead_start[0]:.3f} Y{lead_start[1]:.3f}')
         _emit_cool_dwell(lines, cool_prev_end, lead_start, cool_sec)  # 移動後に残り冷却待機
         lines.append(TORCH_ON)
@@ -1192,7 +1405,8 @@ def _write_original_path(lines, path, fr, pierce,
         if use_z:
             _z_down(lines, pierce_z)
 
-    cur_pos = (round(px(start[0]), 3), round(py(start[1]), 3))
+    if not lead_arc:
+        cur_pos = (round(px(start[0]), 3), round(py(start[1]), 3))
 
     for seg in path.segments:
         if seg.type == 'line':
@@ -1204,6 +1418,10 @@ def _write_original_path(lines, path, fr, pierce,
             cx, cy, r, sa, ea, ccw = seg.data
             cur_pos = _emit_arc_segment(lines, cur_pos, cx, cy, r, sa, ea,
                                          ccw, fr, px, py)
+
+    # 重ね切り（始点を越えて輪郭に沿って切る）。やったときはリードアウトは付けない
+    if overcut > 0 and path.closed:
+        return _emit_overcut_segments(lines, path, cur_pos, overcut, fr, px, py)
 
     if lead_out > 0:
         dx, dy = _tangent_at_end(path.segments[-1])

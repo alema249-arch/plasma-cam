@@ -887,7 +887,7 @@ class PlasmaCamApp:
         t_note.grid(row=9, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
 
         # 円の重ね切り（リードインが「円弧」のとき、円に対してだけ働く）
-        g(sf, '円の重ね切り(mm)', self.circle_overcut, 7, 0)
+        g(sf, '重ね切り(mm)', self.circle_overcut, 7, 0)
         ttk.Label(sf, text='※ リードイン「円弧」選択時、円は円弧で入り、始点を越えてこの長さだけ余分に切る（0で無効）',
                   font=('', 7), foreground='#777', wraplength=260, justify=tk.LEFT
                   ).grid(row=10, column=0, columnspan=4, sticky='w', padx=6, pady=(0, 1))
@@ -3136,14 +3136,17 @@ class PlasmaCamApp:
         from kerf_offset import compute_offset_points
         from gcode_generator import (_calc_lead_start_dir, _common_settings,
                                      _want_ccw, _orient_path, _orient_pts,
-                                     _try_circle_plan, circle_plan_points)
+                                     _try_circle_plan, circle_plan_points,
+                                     make_lead_arc, lead_arc_points,
+                                     _overcut_points)
         try:
             kerf       = float(self.kerf_width.get())
             lead_in    = float(self.lead_in_length.get())
             gp = _common_settings(self._get_settings())
         except Exception:
             kerf, lead_in = 0.0, 0.0
-            gp = {'hole_dir': 'asis', 'outer_dir': 'asis'}
+            gp = {'hole_dir': 'asis', 'outer_dir': 'asis',
+                  'lead_in_type': 'line', 'circle_overcut': 0.0}
 
         moves = []
 
@@ -3190,7 +3193,16 @@ class PlasmaCamApp:
                 path, off_pts_raw, leadin, lead_in, ox, oy)
 
             sx, sy = pts[0]
-            if lead_start and lead_in > 0:
+            lead_arc = make_lead_arc(path, off_pts_raw, leadin, gp)
+            ovc = gp.get('circle_overcut', 0.0) if path.closed else 0.0
+            if lead_arc:
+                # 円弧リードイン: ピアス位置へ早送り → 円弧で輪郭の始点へ
+                apts = [(x + ox, y + oy) for x, y in lead_arc_points(lead_arc)]
+                moves.append({'x': apts[0][0], 'y': apts[0][1],
+                              'rapid': True, 'torch': False})
+                for x, y in apts[1:]:
+                    moves.append({'x': x, 'y': y, 'rapid': False, 'torch': True})
+            elif lead_start and lead_in > 0:
                 # 早送り → リードイン始点
                 moves.append({'x': lead_start[0], 'y': lead_start[1],
                               'rapid': True, 'torch': False})
@@ -3203,6 +3215,14 @@ class PlasmaCamApp:
             # 切断（トーチON）
             for p in pts[1:]:
                 moves.append({'x': p[0], 'y': p[1], 'rapid': False, 'torch': True})
+
+            # 重ね切り: 始点を越えて輪郭に沿って少し余分に切る
+            if ovc > 0:
+                loop = list(pts)
+                if loop[0] != loop[-1]:
+                    loop.append(loop[0])
+                for x, y in _overcut_points(loop, ovc):
+                    moves.append({'x': x, 'y': y, 'rapid': False, 'torch': True})
 
             cur_x, cur_y = pts[-1]
 
