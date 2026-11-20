@@ -109,11 +109,6 @@ def _same(a, b):
         return str(a).strip() == str(b).strip()
 
 
-# 左右2列に分ける（A4横1ページに収めるため）。左に入れるグループ名。残りは右
-_LEFT_TITLES = {'ステッピングモーター', 'スイッチ・レポート', 'リミット・原点復帰',
-                'トーチ（スピンドル）', '1mmあたりのステップ数'}
-
-
 def _table(groups, current, show_cur):
     """グループの一覧を1つの表(HTML)にする。戻り値: (HTML, 正常値と違う件数)"""
     span = 6 if show_cur else 5
@@ -125,7 +120,7 @@ def _table(groups, current, show_cur):
         out.append(f'<tr class="grp"><td colspan="{span}">{html.escape(title)}</td></tr>')
         for key, name, meaning, normal, note in rows:
             if name in ('B', 'C'):
-                continue          # 未使用のB・C軸は省いて1ページに収める
+                continue          # 未使用のB・C軸は省く
             cls = ''
             cur_cell = ''
             if show_cur:
@@ -146,57 +141,58 @@ def _table(groups, current, show_cur):
 
 
 def build_html(current=None):
-    """印刷用HTMLを返す（A4横・1ページ）。current は直近に読んだ {'0':'10', ...}
-    （無ければ空）。あれば「今の値」欄を付け、正常値と違う行を赤くする。"""
+    """印刷用HTMLを返す（A4縦・1ページ）。current は直近に読んだ {'0':'10', ...}
+    （無ければ空）。あれば「今の値」欄を付け、正常値と違う行を赤くする。
+    文字の大きさは、ページの高さいっぱいに収まる最大の大きさへ自動で合わせる。"""
     current = current or {}
     show_cur = bool(current)
-    left = [g for g in GROUPS if g[0] in _LEFT_TITLES]
-    right = [g for g in GROUPS if g[0] not in _LEFT_TITLES]
-    left_html, d1 = _table(left, current, show_cur)
-    right_html, d2 = _table(right, current, show_cur)
+    table_html, diff = _table(GROUPS, current, show_cur)
     hidden = '、'.join(f'${k}({n})' for k, n in _HIDDEN)
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M')
     summary = ''
     if show_cur:
-        summary = (f'<span class="sum">　今の値が正常値と違う項目: <b>{d1 + d2}件</b>'
+        summary = (f'<span class="sum">　今の値が正常値と違う項目: <b>{diff}件</b>'
                    '（赤い行）</span>')
     return f'''<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
 <title>GRBL設定一覧（正常値と意味）</title>
 <style>
-  body {{ font-family: "Yu Gothic UI", "Meiryo", sans-serif; margin: 0; color: #111; }}
-  #wrap {{ padding: 6px 8px; }}
-  h1 {{ font-size: 13pt; margin: 0 0 2px; display: inline; }}
-  p {{ font-size: 7.5pt; margin: 1px 0 4px; }}
-  .sum {{ font-size: 9pt; }}
-  .cols {{ display: flex; gap: 8px; align-items: flex-start; }}
-  .cols > div {{ flex: 1; min-width: 0; }}
+  html, body {{ margin: 0; padding: 0; }}
+  body {{ font-family: "Yu Gothic UI", "Meiryo", sans-serif; color: #111; }}
+  /* A4縦(210mm)から左右の余白7mmずつを引いた幅。画面と印刷で同じ折り返しにする */
+  #wrap {{ width: 196mm; font-size: calc(8pt * var(--s, 1)); }}
+  h1 {{ font-size: 1.75em; margin: 0 0 .15em; display: inline; }}
+  p {{ font-size: .94em; margin: .1em 0 .4em; }}
+  .sum {{ font-size: 1.1em; }}
   table {{ border-collapse: collapse; width: 100%; }}
-  th, td {{ border: 1px solid #999; padding: 1px 3px; font-size: 7.5pt; vertical-align: top; }}
+  th, td {{ border: 1px solid #999; padding: .12em .5em; font-size: 1em; vertical-align: top; }}
   th {{ background: #e8e8e8; }}
-  tr:not(.grp) td:nth-child(2) {{ white-space: nowrap; }}
   .grp td {{ background: #d6e4f0; font-weight: bold; }}
   .num {{ text-align: right; white-space: nowrap; font-family: Consolas, monospace; }}
   .diff td {{ background: #fde0e0; }}
+  tr:not(.grp) td:nth-child(2) {{ white-space: nowrap; }}
   tr {{ page-break-inside: avoid; }}
-  @page {{ size: A4 landscape; margin: 6mm; }}
+  @page {{ size: A4 portrait; margin: 7mm; }}
 </style></head><body>
 <div id="wrap">
 <h1>GRBL設定一覧（正常値と意味）</h1>{summary}
 <p>作成: {now}　／　機種: MKS DLC32 MAX（plasma-cam用）　／　正常値は実機の$$（Z速度を下げた後の設定）　／　
 B・C軸は未使用のため省略　／　パスワード等を含む項目は印刷していません: {html.escape(hidden)}</p>
-<div class="cols"><div>{left_html}</div><div>{right_html}</div></div>
+{table_html}
 </div>
 <script>
-// 印刷時に1ページへ収まらなければ、収まる大きさまで縮小する（A4横の印刷範囲 約198mm）
-function fitOnePage() {{
+// ページの高さ(A4縦 297mm − 余白14mm)いっぱいに収まる最大の文字倍率を二分探索で求める
+function fitPage() {{
   var w = document.getElementById('wrap');
-  w.style.zoom = 1;
-  var avail = (198 / 25.4) * 96;
-  var h = w.scrollHeight;
-  if (h > avail) {{ w.style.zoom = (avail / h) * 0.97; }}
+  var avail = (283 / 25.4) * 96;
+  var lo = 0.5, hi = 3.0;
+  for (var i = 0; i < 24; i++) {{
+    var mid = (lo + hi) / 2;
+    w.style.setProperty('--s', mid);
+    if (w.offsetHeight <= avail) lo = mid; else hi = mid;
+  }}
+  w.style.setProperty('--s', lo * 0.998);
 }}
-window.addEventListener('beforeprint', fitOnePage);
-window.addEventListener('afterprint', function() {{ document.getElementById('wrap').style.zoom = 1; }});
+window.addEventListener('load', fitPage);
 </script>
 </body></html>'''
