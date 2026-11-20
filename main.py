@@ -50,7 +50,8 @@ class PlasmaCamApp:
         self.torch_y = 0.0
         self.torch_z = 0.0
         self.height_map_points = []  # 不陸補正用の測定点 [(機械X, 機械Y, 機械Z), ...]
-        self.height_map_enabled = tk.BooleanVar(value=False)
+        # 測定点が無いときは補正の行が入らないので、既定ONでも他の動作に影響しない
+        self.height_map_enabled = tk.BooleanVar(value=True)
         self.serial_lock = threading.Lock()
         self._tx_queue = queue.Queue()   # GUIスレッドはここに積むだけ
         self._grbl_settings = {}         # 直近に読んだGRBL設定 {'0':'10', ...}
@@ -1138,7 +1139,21 @@ class PlasmaCamApp:
         step_f = ttk.LabelFrame(parent, text='移動量 (mm)')
         step_f.pack(fill=tk.X, padx=5, pady=(0, 2))
 
-        step_row = ttk.Frame(step_f)
+        # 移動量（左）と 速度（右）を横に並べる
+        content_row = ttk.Frame(step_f)
+        content_row.pack(fill=tk.X)
+
+        step_col = ttk.Frame(content_row)
+        step_col.pack(side=tk.LEFT, fill=tk.Y)
+
+        ttk.Separator(content_row, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=8, pady=2)
+
+        speed_col = ttk.Frame(content_row)
+        speed_col.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 4))
+
+        # ── 移動量（左列）──
+        step_row = ttk.Frame(step_col)
         step_row.pack(pady=1, fill=tk.X, padx=6)
         ttk.Label(step_row, text='XY:').pack(side=tk.LEFT)
         self.jog_step = tk.StringVar(value='10')
@@ -1158,7 +1173,7 @@ class PlasmaCamApp:
 
 
         # Z軸専用移動距離
-        z_step_row = ttk.Frame(step_f)
+        z_step_row = ttk.Frame(step_col)
         z_step_row.pack(fill=tk.X, padx=6, pady=(0, 1))
         ttk.Label(z_step_row, text='Z :', foreground='#00897B',
                   font=('', 9, 'bold')).pack(side=tk.LEFT)
@@ -1175,37 +1190,46 @@ class PlasmaCamApp:
                        command=lambda m=mag: self._change_step_z(-m)).grid(
                 row=1, column=c, padx=1)
 
-        # Z軸の大移動距離と専用速度（テーブルの高さ調整を速く行うため。
-        # XYの速度欄とは別に、Zだけ速く動かせる。基板の最高速度($112)が上限）
-        z_fast_row = ttk.Frame(step_f)
-        z_fast_row.pack(fill=tk.X, padx=6, pady=(0, 1))
+        # ── 大移動の速度・距離（右列。速度の下に対応する大移動距離を
+        # 置く。XYの速度欄とは別に、Zだけ速く動かせる。
+        # 基板の最高速度($112)が上限） ──
+        speed_z_row = ttk.Frame(speed_col)
+        speed_z_row.pack(fill=tk.X, padx=6, pady=(1, 1))
+        ttk.Label(speed_z_row, text='Z速度:', foreground='#00897B',
+                  font=('', 9, 'bold')).pack(side=tk.LEFT)
+        self.jog_speed_z = tk.StringVar(value='6000')
+        ttk.Entry(speed_z_row, textvariable=self.jog_speed_z, width=6).pack(side=tk.LEFT, padx=2)
+
+        z_fast_row = ttk.Frame(speed_col)
+        z_fast_row.pack(fill=tk.X, padx=6, pady=(0, 3))
         ttk.Label(z_fast_row, text='Z(大):', foreground='#00897B',
                   font=('', 9, 'bold')).pack(side=tk.LEFT)
         self.jog_step_z_big = tk.StringVar(value='10')
-        ttk.Entry(z_fast_row, textvariable=self.jog_step_z_big, width=5).pack(side=tk.LEFT, padx=(2, 8))
-        ttk.Label(z_fast_row, text='Z速度:').pack(side=tk.LEFT)
-        self.jog_speed_z = tk.StringVar(value='6000')
-        ttk.Entry(z_fast_row, textvariable=self.jog_speed_z, width=6).pack(side=tk.LEFT, padx=2)
+        ttk.Entry(z_fast_row, textvariable=self.jog_step_z_big, width=5).pack(side=tk.LEFT, padx=2)
 
-        # 大移動の距離と速度は1行にまとめて縦を節約
-        speed_row = ttk.Frame(step_f)
+        speed_xy_row = ttk.Frame(speed_col)
+        speed_xy_row.pack(fill=tk.X, padx=6, pady=(1, 1))
+        ttk.Label(speed_xy_row, text='XY速度:').pack(side=tk.LEFT)
+        self.jog_speed = tk.StringVar(value='3000')
+        ttk.Entry(speed_xy_row, textvariable=self.jog_speed, width=6).pack(side=tk.LEFT, padx=2)
+
+        speed_row = ttk.Frame(speed_col)
         speed_row.pack(fill=tk.X, padx=6, pady=(0, 2))
         ttk.Label(speed_row, text='XY(大):').pack(side=tk.LEFT)
         self.jog_step_big = tk.StringVar(value='50')
-        ttk.Entry(speed_row, textvariable=self.jog_step_big, width=5).pack(side=tk.LEFT, padx=(2, 8))
-        ttk.Label(speed_row, text='速度:').pack(side=tk.LEFT)
-        self.jog_speed = tk.StringVar(value='3000')
-        ttk.Entry(speed_row, textvariable=self.jog_speed, width=6).pack(side=tk.LEFT, padx=2)
+        ttk.Entry(speed_row, textvariable=self.jog_step_big, width=5).pack(side=tk.LEFT, padx=2)
 
         jf = ttk.LabelFrame(parent, text='ジョグ（手動移動）')
         jf.pack(fill=tk.X, padx=5, pady=(0, 2))
 
-        btn_grid = ttk.Frame(jf)
-        btn_grid.pack(pady=1)
+        pad_row = ttk.Frame(jf)
+        pad_row.pack(pady=2)
         W = 5
 
-        # XY ジョグ（内側=小移動、外側=大移動の2重構成。斜めは大移動のみ。
-        # ボタンは1行表記にして縦の高さを抑える）
+        # ── XY ジョグ（内側=小移動、外側=大移動の2重構成。斜めは大移動のみ）──
+        btn_grid = ttk.Frame(pad_row)
+        btn_grid.pack(side=tk.LEFT)
+
         ttk.Button(btn_grid, text='Y+大', width=W,
                    command=lambda: self._jog(0, 1, 0, big=True)).grid(row=0, column=2, padx=3, pady=1)
         ttk.Button(btn_grid, text='↖大', width=W,
@@ -1233,17 +1257,37 @@ class PlasmaCamApp:
         ttk.Button(btn_grid, text='Y-大', width=W,
                    command=lambda: self._jog(0, -1, 0, big=True)).grid(row=4, column=2, padx=3, pady=1)
 
-        # Z軸ジョグはパッド最下段の両端に配置（Y-大の左右、押し間違い
-        # 防止のため間隔を広く空ける）
-        ttk.Button(btn_grid, text='Z-', width=W,
-                   command=lambda: self._jog(0, 0, -1)).grid(row=4, column=0, padx=3, pady=1)
-        ttk.Button(btn_grid, text='Z+', width=W,
-                   command=lambda: self._jog(0, 0, 1)).grid(row=4, column=4, padx=3, pady=1)
-        # Z大移動（Zの上下を大きく動かすとき用。Z-/Z+の1段上）
-        ttk.Button(btn_grid, text='Z-大', width=W,
-                   command=lambda: self._jog(0, 0, -1, zbig=True)).grid(row=3, column=0, padx=3, pady=1)
-        ttk.Button(btn_grid, text='Z+大', width=W,
-                   command=lambda: self._jog(0, 0, 1, zbig=True)).grid(row=3, column=4, padx=3, pady=1)
+        # ── Z軸ジョグは誤操作防止のためXYパッドから離し、専用の色付き
+        # パネルにまとめる（押し間違い防止＋見た目での識別）──
+        ttk.Separator(pad_row, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=12, pady=4)
+
+        Z_COLOR      = '#00897B'
+        Z_COLOR_DARK = '#00695C'
+        Z_BG         = '#E0F2F1'
+
+        z_panel = tk.Frame(pad_row, bg=Z_BG, highlightbackground=Z_COLOR,
+                           highlightthickness=1, bd=0)
+        z_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 2), pady=4)
+
+        tk.Label(z_panel, text='Z軸', bg=Z_BG, fg=Z_COLOR_DARK,
+                 font=('Yu Gothic UI', 9, 'bold')).pack(pady=(4, 3))
+
+        def _z_btn(parent_, text, cmd):
+            return tk.Button(
+                parent_, text=text, width=W, command=cmd,
+                bg=Z_COLOR, fg='white', activebackground=Z_COLOR_DARK,
+                activeforeground='white', relief='raised', bd=1,
+                font=('Yu Gothic UI', 9, 'bold'), cursor='hand2')
+
+        _z_btn(z_panel, 'Z+大', lambda: self._jog(0, 0, 1, zbig=True)).pack(
+            padx=6, pady=1)
+        _z_btn(z_panel, 'Z+', lambda: self._jog(0, 0, 1)).pack(
+            padx=6, pady=(1, 8))
+        _z_btn(z_panel, 'Z-', lambda: self._jog(0, 0, -1)).pack(
+            padx=6, pady=(0, 1))
+        _z_btn(z_panel, 'Z-大', lambda: self._jog(0, 0, -1, zbig=True)).pack(
+            padx=6, pady=(1, 4))
 
         mf = ttk.LabelFrame(parent, text='マシン制御')
         mf.pack(fill=tk.X, padx=5, pady=(0, 2))
@@ -1264,6 +1308,8 @@ class PlasmaCamApp:
                    command=self._grbl_backup).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 1))
         ttk.Button(grbl_row, text='🔍 設定チェック/復元',
                    command=self._grbl_check_restore).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(1, 0))
+        ttk.Button(mf, text='🖨 GRBL設定一覧を印刷（正常値と意味）',
+                   command=self._print_grbl_reference).pack(fill=tk.X, padx=5, pady=1)
 
         # X/Y軸入れ替え: 配線でX軸用ドライバーとY軸用ドライバーが逆に
         # 挿さっている機体向けの応急処置。送信するGコードのX⇔Y・I⇔J・G2⇔G3を
@@ -1918,6 +1964,45 @@ class PlasmaCamApp:
         cy = ymax if '上' in corner else ymin
         return (cx, cy)
 
+    def _height_map_guide_targets(self):
+        """高さマップのガイド測定用に、DXF全体の外接矩形の四隅＋中央を
+        5点、実際の切断（G92で現在のトーチ位置=選んだ角、とする変換）と
+        同じ座標変換で機械座標に変換して返す。
+        戻り値: ([(label, mx, my), ...], None) か (None, エラーメッセージ)。"""
+        if not self.dxf_entries:
+            return None, 'DXFファイルを先に読み込んでください'
+        if not self.cut_from_current_pos.get():
+            return None, ('「現在のトーチ位置を起点に切断」にチェックを入れ、\n'
+                          '切断で使う角にトーチを合わせてからやり直してください')
+        origin = self._cut_origin_point()
+        if origin is None:
+            return None, '基準点が計算できませんでした'
+        try:
+            margin = float(self.lead_in_length.get())
+        except (ValueError, AttributeError):
+            margin = 0.0
+        b = self._layout_bounds(margin)
+        if b is None:
+            return None, '図形の範囲が計算できませんでした'
+        xmin, ymin, xmax, ymax = b
+        fx, fy = origin
+        # 現在のトーチ物理位置 = 選んだ角(fx,fy) となる変換
+        # （_send_gcodeのG92適用時と同じ式）
+        wx, wy = self.torch_x - fx, self.torch_y - fy
+
+        # 1番＝起点にした角、2〜4番はそこから時計回りに隣の角へ、5番＝中央
+        corner_coords = {
+            '左上': (xmin, ymax), '右上': (xmax, ymax),
+            '右下': (xmax, ymin), '左下': (xmin, ymin),
+        }
+        CW_ORDER = ['左上', '右上', '右下', '左下']   # この並びが時計回り
+        origin_label = self.cut_origin_corner.get()
+        start_idx = CW_ORDER.index(origin_label) if origin_label in CW_ORDER else 0
+        ordered_labels = [CW_ORDER[(start_idx + i) % 4] for i in range(4)]
+        local_pts = [(lbl, *corner_coords[lbl]) for lbl in ordered_labels]
+        local_pts.append(('中央', (xmin + xmax) / 2, (ymin + ymax) / 2))
+        return [(label, lx + wx, ly + wy) for label, lx, ly in local_pts], None
+
     def _frame_test_run(self):
         """切断範囲の外枠をトーチOFFのままなぞる試走。
         鉄板のどのあたりを使うかを切断前に確認するための機能。"""
@@ -2022,6 +2107,62 @@ class PlasmaCamApp:
         return bool(self._SKIPPABLE_RE.match(line.strip().upper()))
 
     # ------------------------------------------------------------------ GRBL設定 バックアップ/復元
+    def _print_grbl_reference(self):
+        """GRBL設定の「項目・意味・正常値」を印刷用HTMLにしてブラウザで開く。
+        基板には何も送らない（$$の自動送信はしない方針）。直近に読んだ$$が
+        あれば「今の値」欄を付け、正常値と違う行を赤くする。"""
+        import tempfile
+        import subprocess
+        import webbrowser
+        import grbl_reference
+        try:
+            page = grbl_reference.build_html(self._grbl_settings)
+            tmp = tempfile.gettempdir()
+            html_path = os.path.join(tmp, 'plasma_cam_grbl_settings.html')
+            pdf_path = os.path.join(tmp, 'plasma_cam_grbl_settings.pdf')
+            with open(html_path, 'w', encoding='utf-8') as f:
+                f.write(page)
+        except Exception as e:
+            messagebox.showerror('エラー', f'一覧の作成に失敗しました:\n{e}')
+            return
+        with_cur = '（今の値つき）' if self._grbl_settings else \
+            '。今の値も載せたいときは、先にコンソールに $$ を送ってから押してください'
+
+        # Edgeで直接PDFにする（A4横1枚に固定される）。時間がかかるので別スレッドで行い、
+        # Edgeが無い・失敗したときは、ブラウザでHTMLを開く
+        def worker():
+            ok = False
+            for exe in (r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+                        r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
+                        r'C:\Program Files\Google\Chrome\Application\chrome.exe'):
+                if not os.path.exists(exe):
+                    continue
+                try:
+                    if os.path.exists(pdf_path):
+                        os.remove(pdf_path)
+                    subprocess.run(
+                        [exe, '--headless=new', '--disable-gpu', '--no-pdf-header-footer',
+                         f'--print-to-pdf={pdf_path}', 'file:///' + html_path.replace('\\', '/')],
+                        timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                    ok = os.path.exists(pdf_path)
+                except Exception:
+                    ok = False
+                if ok:
+                    break
+
+            def done():
+                if ok:
+                    os.startfile(pdf_path)
+                    self._log(f'🖨 GRBL設定一覧のPDFを開きました{with_cur}', 'info')
+                else:
+                    webbrowser.open('file:///' + html_path.replace('\\', '/'))
+                    self._log(f'🖨 GRBL設定一覧を開きました（PDF化できなかったためブラウザ表示。'
+                              f'印刷は横向き・余白最小で）{with_cur}', 'info')
+            self.root.after(0, done)
+
+        self._log('🖨 GRBL設定一覧を作成中…', 'info')
+        threading.Thread(target=worker, daemon=True).start()
+
     def _read_grbl_settings(self, timeout=2.0):
         """$$ を送って現在のGRBL設定を {番号:値} で読み取る。
         バックグラウンドスレッドから呼ぶこと（最大 timeout 秒ブロックする）。
@@ -2142,9 +2283,45 @@ class PlasmaCamApp:
         for px_, py_, pz_ in pts:
             if (mx - px_) ** 2 + (my - py_) ** 2 < 1e-6:
                 return pz_
+        # 3点以上あれば、まず全体の傾き（平面 z=a+bx+cy）を当てはめ、
+        # 平面とのずれ（残差）だけを距離の逆数で補う。IDWだけだと測定点の
+        # 近くで高さが平らになり、傾いたテーブルで点の間の高さが大きくずれる
+        plane = self._fit_height_plane(pts)
+        if plane is None:
+            weights = [1.0 / ((mx - px_) ** 2 + (my - py_) ** 2) for px_, py_, _ in pts]
+            wsum = sum(weights)
+            return sum(w * pz_ for w, (_, _, pz_) in zip(weights, pts)) / wsum
+        a, b, c = plane
         weights = [1.0 / ((mx - px_) ** 2 + (my - py_) ** 2) for px_, py_, _ in pts]
         wsum = sum(weights)
-        return sum(w * pz_ for w, (_, _, pz_) in zip(weights, pts)) / wsum
+        resid = sum(w * (pz_ - (a + b * px_ + c * py_))
+                    for w, (px_, py_, pz_) in zip(weights, pts)) / wsum
+        return a + b * mx + c * my + resid
+
+    @staticmethod
+    def _fit_height_plane(pts):
+        """測定点に最小二乗で平面 z=a+bx+cy を当てはめて (a,b,c) を返す。
+        3点未満・一直線上など解けないときは None。"""
+        if len(pts) < 3:
+            return None
+        n = float(len(pts))
+        sx = sum(p[0] for p in pts); sy = sum(p[1] for p in pts)
+        sz = sum(p[2] for p in pts)
+        sxx = sum(p[0] * p[0] for p in pts); syy = sum(p[1] * p[1] for p in pts)
+        sxy = sum(p[0] * p[1] for p in pts)
+        sxz = sum(p[0] * p[2] for p in pts); syz = sum(p[1] * p[2] for p in pts)
+        # 正規方程式 [[n,sx,sy],[sx,sxx,sxy],[sy,sxy,syy]] [a,b,c] = [sz,sxz,syz]
+        m = [[n, sx, sy, sz], [sx, sxx, sxy, sxz], [sy, sxy, syy, syz]]
+        for col in range(3):
+            piv = max(range(col, 3), key=lambda r: abs(m[r][col]))
+            if abs(m[piv][col]) < 1e-9:
+                return None
+            m[col], m[piv] = m[piv], m[col]
+            for r in range(3):
+                if r != col:
+                    k = m[r][col] / m[col][col]
+                    m[r] = [m[r][j] - k * m[col][j] for j in range(4)]
+        return m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]
 
     def _apply_height_compensation(self, lines, warp_origin_x, warp_origin_y,
                                     start_x, start_y, start_z):
@@ -2164,56 +2341,128 @@ class PlasmaCamApp:
         base_h = self._interpolate_height(start_x, start_y)
         if base_h is None:
             return lines
+        # 補正は「送信時のトーチが、開始位置で切るのにちょうどいい高さにある」前提。
+        # ずれの確認用に、開始位置でのトーチの板からの高さを表示する
+        self._log(f'📏 高さマップ: 開始位置の板の高さ {base_h:.3f} / トーチ {start_z:.3f}'
+                  f'（板から {start_z - base_h:.2f}mm）', 'info')
+
+        # 切断中のZ追従: 直線を分ける最大の長さ(mm)と、1区間でZを変える最大量(mm)
+        FOLLOW_MAX_LEN = 10.0
+        FOLLOW_MAX_DZ = 0.3
 
         out = []
-        cur_wx, cur_wy = start_x - warp_origin_x, start_y - warp_origin_y
+        wo_x, wo_y = warp_origin_x, warp_origin_y   # 作業座標→機械座標の足し込み量
+        cur_wx, cur_wy = start_x - wo_x, start_y - wo_y
         cur_z = start_z
-        applied_offset = 0.0   # 直前の発火で既にcur_zに加算済みの補正量
-        applied_count = 0
+        applied_offset = 0.0   # 今cur_zに加算済みの補正量（基準位置からの高さの差）
+        applied_count = 0      # 着火前に補正した回数
+        follow_count = 0       # 切断中にZを追従させた行数
+        in_cut = False         # M3〜M5の間（トーチ点灯中）
         n = len(lines)
+
+        def offset_at(wx, wy):
+            """作業座標(wx,wy)での、基準位置からの板の高さの差"""
+            h = self._interpolate_height(wx + wo_x, wy + wo_y)
+            return applied_offset if h is None else h - base_h
+
         i = 0
         while i < n:
             line = lines[i]
+            s = line.strip()
 
-            if (line.strip() == 'G91' and i + 2 < n
-                    and lines[i + 2].strip() == 'G90'):
+            if s == 'G91' and i + 2 < n and lines[i + 2].strip() == 'G90':
                 mz = re.match(r'^G0 Z(-?[\d.]+)$', lines[i + 1].strip())
                 if mz:
                     cur_z += float(mz.group(1))
 
+            # G92.1以降の座標は、作業原点の解除後なので機械座標そのもの
+            if s == 'G92.1':
+                cur_wx, cur_wy = cur_wx + wo_x, cur_wy + wo_y
+                wo_x = wo_y = 0.0
+
+            prev_wx, prev_wy = cur_wx, cur_wy
             mx = re.search(r'X(-?[\d.]+)', line)
             my = re.search(r'Y(-?[\d.]+)', line)
-            if mx:
-                cur_wx = float(mx.group(1))
-            if my:
-                cur_wy = float(my.group(1))
+            new_wx = float(mx.group(1)) if mx else cur_wx
+            new_wy = float(my.group(1)) if my else cur_wy
+            is_xy_move = bool(mx or my)
 
-            if line.strip().startswith('M3'):
-                machine_x = cur_wx + warp_origin_x
-                machine_y = cur_wy + warp_origin_y
-                h = self._interpolate_height(machine_x, machine_y)
-                if h is not None:
-                    offset = h - base_h
-                    # 前回の発火で既に加算済みの補正量を打ち消してから、
-                    # 今回の補正量を加算する（毎回「基準からの差分」に
-                    # なるようにし、発火を重ねるたびに積み上がるのを防ぐ）
-                    delta = offset - applied_offset
-                    if abs(delta) > 1e-6:
-                        cur_z += delta
-                        applied_offset = offset
-                        applied_count += 1
-                        out.append('G90')
-                        out.append(f'G0 Z{cur_z:.3f}')
-                        self._log(
-                            f'📏 高さ補正: X{machine_x:.1f} Y{machine_y:.1f} '
-                            f'補正{offset:+.3f}mm → Z{cur_z:.3f}', 'info')
+            handled = False
+            if in_cut and is_xy_move and re.match(r'^G0?1\b', s):
+                # 切断の直線: 板の高さの変化に合わせてZも一緒に動かす。
+                # 長い線や傾きの急な所は途中で分け、Zが急に動かないようにする
+                nominal = cur_z - applied_offset
+                off_end = offset_at(new_wx, new_wy)
+                seg = math.hypot(new_wx - prev_wx, new_wy - prev_wy)
+                steps = max(1, math.ceil(seg / FOLLOW_MAX_LEN),
+                            math.ceil(abs(off_end - applied_offset) / FOLLOW_MAX_DZ))
+                fm = re.search(r'F[\d.]+', s)
+                for k in range(1, steps):
+                    t = k / steps
+                    px = prev_wx + (new_wx - prev_wx) * t
+                    py = prev_wy + (new_wy - prev_wy) * t
+                    zk = nominal + offset_at(px, py)
+                    out.append(f'G1 X{px:.3f} Y{py:.3f} Z{zk:.3f}'
+                               + (f' {fm.group(0)}' if fm else ''))
+                out.append(f'{s} Z{nominal + off_end:.3f}')
+                applied_offset = off_end
+                cur_z = nominal + off_end
+                follow_count += 1
+                handled = True
+            elif in_cut and is_xy_move and re.match(r'^G0?[23]\b', s):
+                # 切断の円弧: 終点の高さに合わせたZを付ける（らせん状に動く）
+                nominal = cur_z - applied_offset
+                off_end = offset_at(new_wx, new_wy)
+                out.append(f'{s} Z{nominal + off_end:.3f}')
+                applied_offset = off_end
+                cur_z = nominal + off_end
+                follow_count += 1
+                handled = True
+            elif not in_cut and is_xy_move and re.match(r'^G0?0\b', s):
+                # 移動中の早送り: 行き先の板が今より高いなら、動く前に先にZを上げる
+                # （動いた後に上げると、移動中にトーチが板に当たるため）
+                off_t = offset_at(new_wx, new_wy)
+                d = off_t - applied_offset
+                if d > 1e-6:
+                    cur_z += d
+                    applied_offset = off_t
+                    out.append('G90')
+                    out.append(f'G0 Z{cur_z:.3f}')
 
-            out.append(line)
+            # M3(着火)だけを対象にする。startswith('M3')だとジョブ末尾のM30まで
+            # 着火と見なし、終了位置の座標で誤った補正を入れてしまう
+            if re.match(r'^M3(\s|$)', s):
+                machine_x = new_wx + wo_x
+                machine_y = new_wy + wo_y
+                offset = offset_at(new_wx, new_wy)
+                # 今の補正量との差だけ動かす（発火を重ねても積み上がらない）
+                delta = offset - applied_offset
+                if abs(delta) > 1e-6:
+                    cur_z += delta
+                    applied_offset = offset
+                    out.append('G90')
+                    out.append(f'G0 Z{cur_z:.3f}')
+                applied_count += 1
+                self._log(
+                    f'📏 高さ補正: X{machine_x:.1f} Y{machine_y:.1f} '
+                    f'補正{offset:+.3f}mm → Z{cur_z:.3f}', 'info')
+                in_cut = True
+            elif s == 'M5':
+                in_cut = False
+
+            # ジョブ終了時は、補正で加算したぶんを戻して開始時の高さにする
+            # （戻さないと、実行するたびにZが補正量だけずれたまま終わる）
+            if s == 'M30' and abs(applied_offset) > 1e-6:
+                out.append('G90')
+                out.append(f'G0 Z{cur_z - applied_offset:.3f}')
+
+            if not handled:
+                out.append(line)
+            cur_wx, cur_wy = new_wx, new_wy
             i += 1
 
-        if applied_count == 0:
-            self._log('📏 高さマップ: 全ての発火位置で補正量が0でした'
-                       '（測定点の高さが基準位置とほぼ同じ）', 'info')
+        self._log(f'📏 高さマップ: 着火前の補正 {applied_count}回、'
+                  f'切断中のZ追従 {follow_count}行', 'info')
 
         return out
 
@@ -3927,27 +4176,62 @@ class SimWindow:
 class HeightMapWindow:
     def __init__(self, parent, app):
         self.app = app
+        self._guide_points = None   # [(label, mx, my), ...] ガイド測定中のみ
+        self._guide_idx = 0
 
         win = tk.Toplevel(parent)
         win.title('📏 高さマップ（不陸補正）')
-        win.geometry('420x440')
+        win.geometry('440x620')
         win.transient(parent)  # メイン画面の子ウィンドウにして、裏に隠れないようにする
         self._win = win
 
         tk.Label(
             win,
-            text='メイン画面のジョグでZ軸を下げ、鉄板に触れた位置で\n'
-                 '「ここの高さを登録」を押してください。\n'
-                 '板の上の何か所か（四隅など）で繰り返すと、切断時に\n'
-                 'その場所の高さに合わせてZを自動補正します。',
+            text='DXFの四隅＋中央(5点)を自動で順番に回る「ガイド測定」か、\n'
+                 '手動でメイン画面のジョグでZ軸を下げ、鉄板に触れた位置で\n'
+                 '登録する方法が使えます。切断時はこのデータでZを自動補正します。',
             font=('Yu Gothic UI', 9), fg='#555', justify=tk.LEFT,
         ).pack(padx=10, pady=(10, 4), anchor='w')
 
         self._pos_label = ttk.Label(win, text='現在位置: ---',
                                      font=('Yu Gothic UI', 10, 'bold'))
-        self._pos_label.pack(pady=(0, 6))
+        self._pos_label.pack(pady=(0, 4))
 
-        ttk.Button(win, text='📍 ここの高さを登録',
+        # ── ガイド測定（DXF四隅＋中央）──
+        guide_f = ttk.LabelFrame(win, text='📐 ガイド測定（DXFの四隅＋中央を自動で順番に）')
+        guide_f.pack(fill=tk.X, padx=10, pady=(0, 6))
+
+        tk.Label(
+            guide_f,
+            text='①「現在のトーチ位置を起点に切断」にチェックを入れ、\n'
+                 '　切断で使う角にトーチを合わせてから「開始」を押す\n'
+                 '②自動でその点へ移動するので、ジョグでZ軸を下げて\n'
+                 '　鉄板に触れたら「ここで高さを登録」を押す（×5点）',
+            font=('', 8), fg='#777', justify=tk.LEFT,
+        ).pack(anchor='w', padx=6, pady=(4, 2))
+
+        self._guide_status = ttk.Label(guide_f, text='未開始',
+                                       font=('Yu Gothic UI', 9, 'bold'))
+        self._guide_status.pack(anchor='w', padx=6, pady=(0, 4))
+
+        self._guide_start_btn = ttk.Button(
+            guide_f, text='▶ 開始（1:起点→2〜4:時計回り→5:中央）',
+            command=self._start_guide)
+        self._guide_start_btn.pack(fill=tk.X, padx=6, pady=(0, 2))
+
+        self._guide_register_btn = ttk.Button(
+            guide_f, text='📍 ここで高さを登録', state=tk.DISABLED,
+            command=self._guide_register)
+        self._guide_register_btn.pack(fill=tk.X, padx=6, pady=(0, 2))
+
+        self._guide_cancel_btn = ttk.Button(
+            guide_f, text='✖ ガイド中止', state=tk.DISABLED,
+            command=self._cancel_guide)
+        self._guide_cancel_btn.pack(fill=tk.X, padx=6, pady=(0, 4))
+
+        ttk.Separator(win, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=10, pady=(0, 4))
+
+        ttk.Button(win, text='📍 （手動）今の位置の高さを登録',
                    command=self._register).pack(fill=tk.X, padx=10, pady=(0, 6))
 
         list_frame = ttk.Frame(win)
@@ -3962,6 +4246,10 @@ class HeightMapWindow:
         sb = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self._tv.yview)
         self._tv.config(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # 測定した板の高さの最高・最低・差（板がどれだけ傾いているかの目安）
+        self._range_label = ttk.Label(win, text='', font=('Yu Gothic UI', 9, 'bold'))
+        self._range_label.pack(padx=10, pady=(4, 0), anchor='w')
 
         btn_row = ttk.Frame(win)
         btn_row.pack(fill=tk.X, padx=10, pady=6)
@@ -3986,6 +4274,108 @@ class HeightMapWindow:
                  f'Y={self.app.torch_y:.3f}  Z={self.app.torch_z:.3f}')
         self._win.after(300, self._update_pos_loop)
 
+    # ------------------------------------------------------------ ガイド測定
+    def _start_guide(self):
+        if not self.app.ser or not self.app.ser.is_open:
+            messagebox.showwarning('警告', '先に接続してください')
+            return
+        if self.app.streaming:
+            messagebox.showwarning('警告', '切断中は実行できません')
+            return
+        targets, err = self.app._height_map_guide_targets()
+        if err:
+            messagebox.showwarning('警告', err)
+            return
+
+        msg = 'DXFの四隅＋中央(5点)を順番に自動計測します。\n'
+        if self.app.height_map_points:
+            msg += '既存の測定点はクリアされます。\n'
+        msg += ('各点に移動したら、ジョグでZ軸を下げて鉄板に触れた位置で\n'
+                '「ここで高さを登録」を押してください。よろしいですか？')
+        if not messagebox.askyesno('確認', msg):
+            return
+
+        self.app.height_map_points.clear()
+        self._refresh_list()
+
+        # 計測が終わったらこの位置(X,Y,Z)へ戻る。補正の基準が「送信開始位置での
+        # 高さ」なので、開始時と同じ位置・高さに戻しておく必要がある
+        self._guide_origin = (self.app.torch_x, self.app.torch_y, self.app.torch_z)
+        self._guide_points = targets
+        self._guide_idx = 0
+        self._guide_start_btn.config(state=tk.DISABLED)
+        self._guide_register_btn.config(state=tk.NORMAL)
+        self._guide_cancel_btn.config(state=tk.NORMAL)
+        self._guide_goto_current()
+
+    # 登録後、次の点へ移動する前にZを持ち上げる量(mm)。板が傾いていて次の点の
+    # 板が高いと、5mmでは移動中に擦るため10mmにした
+    _GUIDE_Z_LIFT = 10.0
+
+    def _guide_goto_current(self):
+        label, mx, my = self._guide_points[self._guide_idx]
+        n = len(self._guide_points)
+        self.app._send_serial(f'G0 X{mx:.3f} Y{my:.3f}')
+        self.app._log(
+            f'📏 高さマップガイド: ポイント{self._guide_idx + 1}/{n}（{label}）'
+            f' X{mx:.3f} Y{my:.3f} へ移動', 'info')
+        self._guide_status.config(
+            text=f'ポイント {self._guide_idx + 1}/{n}（{label}）: '
+                 'ジョグでZを合わせて登録してください')
+
+    def _guide_register(self):
+        if not self._guide_points:
+            return
+        pt = (self.app.torch_x, self.app.torch_y, self.app.torch_z)
+        self.app.height_map_points.append(pt)
+        self._refresh_list()
+
+        # 登録後、次の点へ移動する前にZを少し持ち上げる
+        # （鉄板を擦らないための安全策）
+        self.app._send_serial('G91')
+        self.app._send_serial(f'G0 Z{self._GUIDE_Z_LIFT:.3f}')
+        self.app._send_serial('G90')
+
+        self._guide_idx += 1
+        if self._guide_idx >= len(self._guide_points):
+            self._guide_return_to_origin(max(z for _, _, z in self.app.height_map_points))
+            self._guide_status.config(text='✅ 5点すべて計測完了（開始位置へ戻りました）')
+            self._guide_points = None
+            self._guide_register_btn.config(state=tk.DISABLED)
+            self._guide_cancel_btn.config(state=tk.DISABLED)
+            self._guide_start_btn.config(state=tk.NORMAL)
+            messagebox.showinfo(
+                '完了',
+                '高さマップの計測が完了しました。\n'
+                'トーチは開始時の位置に戻っています。\n'
+                '「切断時にこの高さマップで補正する」にチェックが\n'
+                '入っていると、切断時にこのデータで補正されます。')
+        else:
+            self._guide_goto_current()
+
+    def _guide_return_to_origin(self, last_z):
+        """5点の計測が終わったあと、ガイド開始時の位置(X,Y,Z)へ戻る。
+        板を擦らないよう、先にZを「測定した最も高い板の高さ＋持ち上げ量」と
+        開始時Zの高い方まで上げ、XYを動かしてから、最後に開始時のZへ下ろす。"""
+        ox, oy, oz = self._guide_origin
+        safe_z = max(last_z + self._GUIDE_Z_LIFT, oz)
+        self.app._send_serial('G90')
+        self.app._send_serial(f'G0 Z{safe_z:.3f}')
+        self.app._send_serial(f'G0 X{ox:.3f} Y{oy:.3f}')
+        self.app._send_serial(f'G0 Z{oz:.3f}')
+        self.app._log(
+            f'📏 高さマップガイド: 開始位置 X{ox:.3f} Y{oy:.3f} Z{oz:.3f} へ戻ります',
+            'info')
+
+    def _cancel_guide(self):
+        self._guide_points = None
+        self._guide_idx = 0
+        self._guide_status.config(text='中止しました')
+        self._guide_register_btn.config(state=tk.DISABLED)
+        self._guide_cancel_btn.config(state=tk.DISABLED)
+        self._guide_start_btn.config(state=tk.NORMAL)
+
+    # ------------------------------------------------------------ 手動登録・一覧
     def _register(self):
         pt = (self.app.torch_x, self.app.torch_y, self.app.torch_z)
         self.app.height_map_points.append(pt)
@@ -3996,6 +4386,12 @@ class HeightMapWindow:
         for i, (x, y, z) in enumerate(self.app.height_map_points):
             self._tv.insert('', tk.END, iid=str(i),
                              values=(i + 1, f'{x:.3f}', f'{y:.3f}', f'{z:.3f}'))
+        zs = [z for _, _, z in self.app.height_map_points]
+        if zs:
+            self._range_label.config(
+                text=f'最高 {max(zs):.3f} / 最低 {min(zs):.3f} / 差 {max(zs) - min(zs):.3f} mm')
+        else:
+            self._range_label.config(text='')
 
     def _delete_selected(self):
         sel = self._tv.selection()

@@ -6,7 +6,7 @@
     "lead_in_type": "arc",
     "lead_out_length": "1.0",
     "pierce_delay": "0.3",
-    "post_cut_delay": "1.0",
+    "post_cut_delay": "2.0",
     "pierce_z_height": "1.5",
     "cut_z_height": "1.5",
     "home_z_clearance": "0.0",
@@ -15,12 +15,13 @@
     "sync_a_to_x": "True",
     "cool_total_sec": "3.0",
     "first_fire_sec": "2.5",
-    "hole_direction": "asis",
-    "outer_direction": "cw",
-    "corner_speed": "700.0",
+    "circle_overcut": "3.0",
+    "hole_direction": "ccw",
+    "outer_direction": "ccw",
+    "corner_percent": "60.0",
     "corner_angle": "45.0",
-    "corner_dist": "3.0",
-    "corner_small_r": "16.0"
+    "corner_dist": "4.0",
+    "corner_small_r": "6.0"
   },
   "thickness_speeds": {
     "1.6": {
