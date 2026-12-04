@@ -10,7 +10,7 @@
     "pierce_z_height": "1.5",
     "cut_z_height": "1.5",
     "home_z_clearance": "0.0",
-    "stencil_mode": "True",
+    "stencil_mode": "False",
     "swap_xy_axes": "False",
     "sync_a_to_x": "True",
     "cool_total_sec": "3.0",
