@@ -161,19 +161,17 @@ def bulge_to_arc(p1, p2, bulge) -> Segment:
         return None
 
     r = d * (1 + bulge * bulge) / (4 * abs(bulge))
-    dist_to_center = math.sqrt(max(0, r * r - (d / 2) ** 2))
+    # 弦の中点から中心までの距離（p1→p2 の左側を正とする）。
+    # |bulge|>1（半円を超える円弧）では符号が反転し、中心は反対側に来る
+    h = d * (1 - bulge * bulge) / (4 * bulge)
 
     mx = (p1[0] + p2[0]) / 2
     my = (p1[1] + p2[1]) / 2
     px = -dy / d
     py = dx / d
 
-    if bulge > 0:
-        cx = mx + dist_to_center * px
-        cy = my + dist_to_center * py
-    else:
-        cx = mx - dist_to_center * px
-        cy = my - dist_to_center * py
+    cx = mx + h * px
+    cy = my + h * py
 
     sa = math.degrees(math.atan2(p1[1] - cy, p1[0] - cx))
     ea = math.degrees(math.atan2(p2[1] - cy, p2[0] - cx))
