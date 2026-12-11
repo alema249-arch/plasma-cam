@@ -191,11 +191,25 @@ def reverse_segment(seg: Segment) -> Segment:
     return seg
 
 
+def _reverse_piece(piece: List[Segment]) -> List[Segment]:
+    """ひとつながりの線分列を逆向きにする"""
+    return [reverse_segment(s) for s in reversed(piece)]
+
+
 def chain_segments(segments: List[Segment]) -> List[Path]:
-    if not segments:
+    """バラバラの線分を端点の近さでつないで Path にする"""
+    return chain_pieces([[s] for s in segments])
+
+
+def chain_pieces(pieces: List[List[Segment]]) -> List[Path]:
+    """ひとつながりの線分列（ピース）同士を端点の近さでつないで Path にする。
+    ポリラインのように最初からつながっている線分列は1ピースとして渡すことで、
+    0.5mmより短い線分が「単独で閉じた図形」と誤判定されるのを防ぐ"""
+    pieces = [p for p in pieces if p]
+    if not pieces:
         return []
 
-    used = [False] * len(segments)
+    used = [False] * len(pieces)
     paths = []
 
     while True:
@@ -203,10 +217,10 @@ def chain_segments(segments: List[Segment]) -> List[Path]:
         if start_idx is None:
             break
 
-        chain = [segments[start_idx]]
+        chain = list(pieces[start_idx])
         used[start_idx] = True
 
-        if points_equal(chain[0].start, chain[0].end):
+        if points_equal(chain[0].start, chain[-1].end):
             paths.append(Path(chain, closed=True))
             continue
 
@@ -216,16 +230,16 @@ def chain_segments(segments: List[Segment]) -> List[Path]:
 
             # 末尾方向へ伸ばす
             current_end = chain[-1].end
-            for i, seg in enumerate(segments):
+            for i, pc in enumerate(pieces):
                 if used[i]:
                     continue
-                if points_equal(seg.start, current_end):
-                    chain.append(seg)
+                if points_equal(pc[0].start, current_end):
+                    chain.extend(pc)
                     used[i] = True
                     extended = True
                     break
-                elif points_equal(seg.end, current_end):
-                    chain.append(reverse_segment(seg))
+                elif points_equal(pc[-1].end, current_end):
+                    chain.extend(_reverse_piece(pc))
                     used[i] = True
                     extended = True
                     break
@@ -233,16 +247,16 @@ def chain_segments(segments: List[Segment]) -> List[Path]:
             # 先頭方向へ伸ばす
             if not extended:
                 current_start = chain[0].start
-                for i, seg in enumerate(segments):
+                for i, pc in enumerate(pieces):
                     if used[i]:
                         continue
-                    if points_equal(seg.end, current_start):
-                        chain.insert(0, seg)
+                    if points_equal(pc[-1].end, current_start):
+                        chain[0:0] = pc
                         used[i] = True
                         extended = True
                         break
-                    elif points_equal(seg.start, current_start):
-                        chain.insert(0, reverse_segment(seg))
+                    elif points_equal(pc[0].start, current_start):
+                        chain[0:0] = _reverse_piece(pc)
                         used[i] = True
                         extended = True
                         break
@@ -265,28 +279,39 @@ def chain_segments(segments: List[Segment]) -> List[Path]:
     return paths
 
 
-def collect_segments(entity, segments: list):
-    """INSERT（ブロック参照）を再帰展開しながらセグメントを収集する"""
+# 1つのエンティティから出る線分が最初からつながっている種類
+_CONNECTED_TYPES = ('LWPOLYLINE', 'POLYLINE', 'CIRCLE', 'SPLINE', 'ELLIPSE')
+
+
+def collect_segments(entity, pieces: list):
+    """INSERT（ブロック参照）を再帰展開しながら、エンティティごとの線分列（ピース）を収集する。
+    ポリライン等は1エンティティ＝1ピース、LINE/ARC は1線分＝1ピース"""
     if entity.dxftype() == 'INSERT':
         try:
             for sub in entity.virtual_entities():
-                collect_segments(sub, segments)
+                collect_segments(sub, pieces)
         except Exception:
             pass
+        return
+    segs = entity_to_segments(entity)
+    if not segs:
+        return
+    if entity.dxftype() in _CONNECTED_TYPES:
+        pieces.append(segs)
     else:
-        segments.extend(entity_to_segments(entity))
+        pieces.extend([s] for s in segs)
 
 
 def read_dxf(filename: str) -> List[Path]:
     doc = ezdxf.readfile(filename)
     msp = doc.modelspace()
-    segments = []
+    pieces = []
     entity_types: dict = {}
     for entity in msp:
         t = entity.dxftype()
         entity_types[t] = entity_types.get(t, 0) + 1
-        collect_segments(entity, segments)
-    paths = chain_segments(segments)
+        collect_segments(entity, pieces)
+    paths = chain_pieces(pieces)
     # 診断情報を属性として付与（main.py でログ出力に使う）
     read_dxf._last_entity_types = entity_types
     return paths
